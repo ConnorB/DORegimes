@@ -7,7 +7,7 @@ format: html
 ```{r}
 #| include: false
 library(data.table)
-library(tidyverse, warn.conflicts = F)
+library(tidyverse, warn.conflicts = FALSE)
 library(dataRetrieval)
 library(styler)
 library(scales)
@@ -79,14 +79,14 @@ okabeIto <- c(
 gp_streams <- st_read(
   "~/Dropbox/AIMS/GIS/Results/AIMS_GreatPlains.gpkg",
   layer = "Streams",
-  quiet = T
+  quiet = TRUE
 ) |>
   filter(watershed %in% c("KNZ", "SHN", "YMR")) |>
   st_transform(crs = 4326)
 gp_sheds <- st_read(
   "~/Dropbox/AIMS/GIS/Results/AIMS_GreatPlains.gpkg",
   layer = "Watersheds",
-  quiet = T
+  quiet = TRUE
 ) |>
   filter(watershed %in% c("KNZ", "SHN", "YMR")) |>
   st_transform(crs = 4326)
@@ -923,7 +923,7 @@ daily_presAbsMW <- mwStics |>
   filter(!is.na(watershed)) |>
   group_by(watershed, siteId, date) |>
   summarise(wetdry = preMetabolizer::calc_mode(wetdry), .groups = "drop") |>
-  split(~watershed, drop = T) |>
+  split(~watershed, drop = TRUE) |>
   lapply(\(df) {
     df |>
       select(date, siteId, wetdry) |>
@@ -1023,17 +1023,26 @@ nDays_watershed |>
 #   "GBJ" = "DFB-1",
 #   "JDR" = "DSB-1"
 # )
+# name_map <- c(
+#   JDR = "SA-1",
+#   GBJ = "SA-2",
+#   KNZ = "SP-1",
+#   SHN = "SP-2",
+#   YMR = "SP-3",
+#   WHR = "HF-1",
+#   PRF = "HF-2",
+#   TAL = "HF-3"
+# )
 name_map <- c(
-  JDR = "SA-1",
-  GBJ = "SA-2",
-  KNZ = "SP-1",
-  SHN = "SP-2",
-  YMR = "SP-3",
-  WHR = "HF-1",
-  PRF = "HF-2",
-  TAL = "HF-3"
+  JDR = "MW-1",
+  GBJ = "MW-2",
+  KNZ = "GP-1",
+  SHN = "GP-2",
+  YMR = "GP-3",
+  WHR = "SF-1",
+  PRF = "SF-2",
+  TAL = "SF-3"
 )
-
 
 shed_maps <- list()
 for (shed in names(all_dems)) {
@@ -1249,7 +1258,7 @@ p <- ggplot() +
       face = "bold",
       size = 14,
       hjust = 0.5,
-      text = element_text(family = "Helvetica")
+      family = "Helvetica"
     ),
     legend.position = "bottom",
     legend.title = element_text(size = 35, family = "Helvetica"), # bigger title text
@@ -1279,7 +1288,7 @@ cowplot::ggsave2(
 )
 ```
 
-## Connectivity Paper
+# Connectivity Paper
 
 ## Relative Elevation
 
@@ -1521,6 +1530,175 @@ cowplot::ggsave2(
   dpi = 600
 )
 ```
+## Contour lines
+
+```{r}
+library(metR)
+
+
+shed_maps <- list()
+all_dems_connectivity <- all_dems[
+  names(all_dems) %in% connectivity_meta$watershed
+]
+
+for (shed in names(all_dems_connectivity)) {
+  shed_poly <- all_sheds |> filter(watershed == shed)
+  site_streams <- all_streams |> filter(watershed == shed)
+  site_stics <- all_sites |> filter(watershed == shed)
+
+  if (nrow(shed_poly) == 0) {
+    warning("No polygon for ", shed, ", skipping...")
+    next
+  }
+
+  crs_target <- crs(all_dems_connectivity[[shed]])
+  shed_poly <- shed_poly |> st_transform(crs_target)
+  site_streams <- site_streams |> st_transform(crs_target)
+
+  super_sens <- site_stics |>
+    st_transform(crs_target) |>
+    filter(
+      siteId %in%
+        c(
+          "GSS01",
+          "JSS01",
+          "SFM01",
+          "SHM01",
+          "ENM01",
+          "WHM01",
+          "TLM01",
+          "PRM01"
+        )
+    )
+
+  site_stics <- site_stics |>
+    st_transform(crs_target) |>
+    filter(
+      !siteId %in%
+        c(
+          "GSS01",
+          "JSS01",
+          "SFM01",
+          "SHM01",
+          "ENM01",
+          "WHM01",
+          "TLM01",
+          "PRM01"
+        )
+    ) |>
+    drop_na(avg_pct_wet) |>
+    mutate(avg_pct_wet = as.numeric(avg_pct_wet))
+
+  # Crop and mask DEM
+  cropped <- all_dems_connectivity[[shed]] |>
+    crop(vect(shed_poly)) |>
+    mask(vect(shed_poly))
+
+  elev_min <- minmax(cropped)[1]
+  elev_max <- minmax(cropped)[2]
+  contour_bin <- signif((elev_max - elev_min) / 10, 1)
+
+  dem_df <- cropped |>
+    aggregate(fact = 4, fun = "mean", na.rm = TRUE) |>
+    as.data.frame(xy = TRUE, na.rm = FALSE) |>
+    rename(elevation = 3)
+
+  p <- ggplot() +
+    metR::geom_contour2(
+      data = dem_df,
+      aes(x = x, y = y, z = elevation),
+      breaks = metR::MakeBreaks(contour_bin),
+      color = "#000000",
+      alpha = 0.5,
+      linewidth = 0.5
+    ) +
+    geom_sf(
+      data = shed_poly,
+      fill = NA,
+      color = site_colors_connectivity[[shed]],
+      linewidth = 2
+    ) +
+    geom_sf(data = site_streams, color = "#1F305E", linewidth = 1) +
+    geom_sf(
+      data = site_stics,
+      aes(fill = avg_pct_wet),
+      shape = 21,
+      color = "#000000",
+      size = 5,
+      stroke = 1,
+      show.legend = FALSE,
+      alpha = 0.8
+    ) +
+    geom_sf(
+      data = super_sens,
+      shape = 22,
+      fill = "red",
+      color = "red",
+      size = 5,
+      alpha = 0.8
+    ) +
+    metR::geom_text_contour(
+      data = dem_df,
+      aes(x = x, y = y, z = elevation),
+      breaks = metR::MakeBreaks(contour_bin),
+      skip = 1,
+      size = 5,
+      color = "grey20",
+      stroke = 0.2,
+      # stroke.colour = "white",
+      label.placer = metR::label_placer_flattest(),
+      check_overlap = TRUE
+    ) +
+    viridis::scale_fill_viridis(
+      name = "Avg. % Wet",
+      option = "viridis",
+      limits = c(0, 100),
+      na.value = "grey80",
+      direction = -1
+    ) +
+    annotation_scale(
+      height = unit(0.35, "cm"),
+      width_hint = 0.5,
+      text_cex = 2
+    ) +
+    labs(
+      title = shed,
+      subtitle = paste0(
+        "Elevation: ",
+        round(elev_range[1], 1),
+        " - ",
+        round(elev_range[2], 1),
+        " m"
+      )
+    ) +
+    theme_void() +
+    theme(
+      plot.title = element_text(
+        color = site_colors_connectivity[[shed]],
+        face = "bold",
+        size = 40,
+        hjust = 0.5
+      ),
+      plot.subtitle = element_text(size = 30, hjust = 0.5, color = "grey50")
+    )
+
+  shed_maps[[shed]] <- p
+  ggsave(
+    filename = paste0(
+      here("Figs/Maps_Connectivity/contour_maps/map_"),
+      shed,
+      ".png"
+    ),
+    plot = p,
+    width = 20,
+    height = 20,
+    units = "cm",
+    dpi = 600,
+    bg = "#FFFF"
+  )
+}
+```
+
 
 # Watershed Slopes
 
@@ -1638,8 +1816,10 @@ site_slope <- all_sites |>
     .groups = "drop"
   )
 
+watershed_order <- c("JDR", "GBJ", "KNZ", "SHN", "YMR", "WHR", "PRF", "TAL")
 result <- stream_slope |>
-  left_join(site_slope, by = "watershed")
+  left_join(site_slope, by = "watershed") |>
+  arrange(factor(watershed, levels = watershed_order))
 
 result
 result_table <- result |>
@@ -1660,7 +1840,7 @@ result_table <- result |>
   ) |>
   fmt_number(
     columns = c(rise_m, run_m, site_slope_m_per_m),
-    decimals = 3
+    decimals = 2
   )
 
 result_table
@@ -1731,4 +1911,18 @@ result_table
 
 result_table |>
   gtsave(filename = here("Figs/Supplement/slope_table.png"))
+```
+
+
+
+```{r}
+knz_streams <- all_streams |> filter(watershed == "KNZ")
+
+# Create a basic plot
+p <- ggplot() +
+  geom_sf(data = knz_streams, color = "#0084A8", size = 1) +
+  theme_void() # Remove axes and background
+p
+# Save as SVG
+ggsave(here("Figs/Maps/knz_streams.svg"), p, width = 3, height = 3)
 ```

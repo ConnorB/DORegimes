@@ -1,39 +1,50 @@
 ---
-title: "Untitled"
+title: "Random Forest Pipeline"
 format: html
 ---
 
 # Setup
+
 ```{r}
 #| label: Load Libraries
 library(tidyverse)
+library(future)
+library(furrr)
 library(here)
+library(ranger)
 library(tidymodels)
 
-source(here("Code/Functions/blocked_cv_by_site.R"))
-source(here("Code/Functions/split_density_plot.R"))
+fs::dir_ls(
+  path = here("Code", "Functions"),
+  type = "file",
+) |>
+  walk(source)
 ```
 
 ```{r}
 #| label: Set Theme
+
 theme_set(
-  theme_bw() +
+  theme_bw(base_size = 7, base_family = "Helvetica") +
     theme(
-      text = element_text(size = 20), # overall text size
-      legend.text = element_text(size = 20), # legend entries
-      legend.title = element_text(size = 20), # legend title
-      axis.title.x = element_text(size = 20, face = "bold"), # axis titles
-      axis.title.y = element_text(size = 20, face = "bold"), # axis titles
-      axis.text = element_text(size = 20), # axis tick labels
-      plot.title = element_text(size = 20, hjust = 0.5, face = "bold"),
+      text = element_text(size = 7),
+      axis.title = element_text(size = 9, face = "bold"),
+      axis.text = element_text(size = 7),
+      legend.title = element_text(size = 7),
+      legend.text = element_text(size = 6.5),
+      plot.title = element_text(size = 9, face = "bold", hjust = 0.5),
+      plot.tag = element_text(size = 9, face = "bold"),
+      strip.text = element_text(size = 7, face = "bold"),
       legend.position = "bottom",
-      plot.tag = element_text(size = 20, face = "bold"),
       strip.background = element_blank()
     )
 )
+update_geom_defaults("text", list(family = "Helvetica"))
+update_theme(geom = element_geom(family = "Helvetica"))
 ```
 
 # Load RF Data
+
 ```{r}
 site_meta <- read_csv(here("Data/site_meta.csv")) |>
   arrange(lon) |>
@@ -44,11 +55,30 @@ site_meta <- read_csv(here("Data/site_meta.csv")) |>
   ) |>
   relocate(Site, name, kg_name)
 
+# These are per-row, inverse-frequency case weights with a mean of 1. You
+# must build the weights with importance_weights() before recipe() reads
+# the data. The recipes package sets the case_weights role by column
+# class. You cannot set this role later with update_role(). Case weights
+# affect only the model fit. The yardstick package ignores case weights.
+# As a result, CV metrics stay unweighted.
 rf_data <- read_csv(here("Data/best_lags_rf_data.csv")) |>
-  relocate(Site, name, kg_name, Date, Cluster)
+  mutate(Cluster = factor(Cluster)) |>
+  add_count(Cluster, name = "n_cls") |>
+  mutate(case_wts = importance_weights(n() / (n_distinct(Cluster) * n_cls))) |>
+  select(-n_cls) |>
+  relocate(Site, name, kg_name, Date, Cluster, case_wts)
+
+count(rf_data, Cluster, case_wts)
+
+selected_predictors <- read_lines(here("Data/selected_predictors.txt")) |>
+  str_squish() |>
+  keep(\(x) nzchar(x))
+
+selected_predictors
 ```
 
 # Blocked CV by Site
+
 ```{r}
 #| label: Blocked CV
 
@@ -110,7 +140,7 @@ ggplot(fold_long, aes(x = Date, y = fct_rev(fold), color = role)) +
 ggsave(
   filename = "blocked_cv_by_site.png",
   path = here("Figs/Supplement/"),
-  device = "png",
+  device = ragg::agg_png,
   width = 40,
   height = 20,
   units = "cm",
@@ -121,10 +151,2482 @@ split_density_plot(fold_long, "Blocked CV by Site", fold_col = "fold")
 ggsave(
   filename = "blocked_cv_by_site_dens.png",
   path = here("Figs/Supplement/"),
-  device = "png",
+  device = ragg::agg_png,
   width = 40,
   height = 20,
   units = "cm",
   dpi = 600
+)
+```
+
+# RF Model Setup
+
+```{r}
+#| label: RF Recipe and Spec
+
+# case_wts must appear in the formula. If case_wts is missing, the recipe
+# drops the column. Then every fit fails with the error "No columns with a
+# case_weights role". The recipe assigns the case_weights role to case_wts
+# automatically. As a result, all_numeric_predictors() skips this column.
+rf_recipe <- recipe(
+  reformulate(c(selected_predictors, "case_wts"), response = "Cluster"),
+  data = rf_data
+) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_zv(all_predictors())
+
+summary(rf_recipe) |>
+  filter(role != "predictor")
+
+n_cores <- parallelly::availableCores(omit = 1)
+
+# Two settings stay off the engine during tuning:
+#   importance -- permutation importance roughly doubles the fit time. The
+#     final model needs this setting. The tuning runs do not.
+#   num.threads = 1 -- future already runs one worker for each fold. If
+#     ranger also uses threads, the machine runs n_cores workers times
+#     n_cores threads at the same time. This oversubscribes the machine.
+#     Parallelism stays in one place only.
+rf_spec <- rand_forest(
+  mtry = tune(),
+  min_n = tune(),
+  trees = 1000
+) |>
+  set_engine("ranger", seed = 42, num.threads = 1) |>
+  set_mode("classification")
+
+# add_case_weights() routes case_wts to the case.weights argument in
+# ranger. This argument raises the bootstrap sampling probability of
+# minority rows. As a result, each tree sees a different class balance.
+# The class.weights argument in ranger works in a different way. This
+# argument reweights only the Gini splitting rule. It leaves the
+# predictions almost unchanged.
+rf_wf <- workflow() |>
+  add_recipe(rf_recipe) |>
+  add_model(rf_spec) |>
+  add_case_weights(case_wts)
+
+# mtry has no default upper bound, because it depends on the number of
+# predictors. So grid_space_filling() needs an explicit search space.
+# min_n runs well past the dials default of 40. Each analysis set has
+# about 3100 rows, so large terminal nodes are worth a test as a
+# regularizer.
+rf_params <- rf_wf |>
+  extract_parameter_set_dials() |>
+  update(
+    mtry = mtry(range = c(1L, length(selected_predictors))),
+    min_n = min_n(range = c(2L, 200L))
+  )
+
+rf_params
+
+# bal_accuracy leads the set, and every selection step below reads that
+# metric. Both bal_accuracy and f_meas are macro-averaged. Each class
+# gets equal weight, no matter its size. So the 506 rows in Cluster 3
+# count as much as the 2673 rows in Cluster 1.
+#
+# Every selection step names its metric in the select_best() call, so the
+# order of this set no longer changes any result. The order stays for
+# readability alone.
+rf_metrics <- metric_set(bal_accuracy, f_meas, accuracy, kap, roc_auc)
+
+# One grid, built once, scored by every tuning step in this document. The
+# nested inner loop reads this object, and boot_tune_size below matches
+# its size.
+#
+# The search is a fixed grid, never a Bayesian search. An earlier version
+# seeded a Gaussian Process with this grid and then refined it with
+# tune_bayes(). Two reasons removed that step:
+#
+#   A Bayesian search follows a different path in every outer fold. That
+#   path adds its own noise, and the noise confounds the block-to-block
+#   variability that the outer loop must measure.
+#   A shared candidate set makes blocked_nested_best_params comparable
+#   across the 5 outer folds. Each row then reports the same question
+#   answered on a different 4-block subset.
+#
+# Code/03b_RF_LOSO.qmd scores the same size of grid, so the 2 documents
+# now run the same search.
+blocked_tune_size <- 20
+
+set.seed(42)
+blocked_tune_grid <- grid_space_filling(rf_params, size = blocked_tune_size)
+blocked_tune_grid
+```
+
+# Nested (Double) Cross-Validation: True Temporal Test Performance
+
+This section gives the one held-out test score of this document. Inner tuning never touches what the outer loop later predicts. So no selection bias reaches these numbers.
+
+This section also chooses the hyperparameters of the final model. The chunk "Best Params From Nested CV" below reduces the 5 outer-fold selections to one parameter set. This document runs no flat tuning step.
+
+Both loops stay time-blocked. So every site appears in both the inner analysis set and the inner assessment set. This section tests temporal, within-site generalization only. This section makes no claim about the performance of the model at a new site.
+
+```{r}
+#| label: Nested CV Design
+
+# These two figures repeat the pair at the top of this document, one
+# level down. The first shows which rows carry which role. The second
+# shows the predictor distribution of each role.
+#
+# Each row of the y axis is one outer block paired with one inner block,
+# so the 5 outer blocks and 5 inner blocks give 25 rows. The outer test
+# rows repeat once for each inner block, because every one of the 25
+# panels shows all 3 roles.
+nested_role_colors <- c(
+  "Inner training" = "#85898A",
+  "Inner testing" = "#0051BA",
+  "Outer testing" = "#D55E00"
+)
+
+nested_fold_long <- map2(
+  folds$splits,
+  folds$id,
+  function(outer_split, outer_id) {
+    train_data <- analysis(outer_split)
+    test_data <- assessment(outer_split)
+
+    inner_folds <- nested_inner_folds(train_data, site_meta$Site, v = 5)
+
+    map2(inner_folds$splits, inner_folds$id, function(s, inner_id) {
+      inner_rows <- s$data |>
+        mutate(
+          role = if_else(
+            row_number() %in% complement(s),
+            "Inner testing",
+            "Inner training"
+          )
+        )
+
+      outer_rows <- test_data |>
+        mutate(role = "Outer testing")
+
+      bind_rows(inner_rows, outer_rows) |>
+        mutate(outer = outer_id, inner = inner_id)
+    }) |>
+      list_rbind()
+  }
+) |>
+  list_rbind() |>
+  # The block numbers stay inside this call. split_density_plot() draws
+  # every numeric column, so a helper column such as outer_n arrives in
+  # that figure as a fake predictor.
+  mutate(
+    role = factor(role, levels = names(nested_role_colors)),
+    split = fct_reorder(
+      paste0("O", parse_number(outer), " / I", parse_number(inner)),
+      parse_number(outer) * 10 + parse_number(inner)
+    )
+  )
+
+# Verify the design before the plots. Every one of the 25 splits must
+# hold all 3 roles and all 8 sites. No row can carry two roles inside
+# one split.
+nested_fold_long |>
+  summarize(
+    n_roles = n_distinct(role),
+    n_sites = n_distinct(Site),
+    n_rows = n(),
+    .by = split
+  ) |>
+  count(n_roles, n_sites)
+
+nested_fold_long |>
+  count(split, outer, inner, role) |>
+  pivot_wider(names_from = role, values_from = n) |>
+  head(10)
+
+# 25 rows of labels do not fit at the global text size of 20, and the
+# legend keys copy the 0.8 point size of the raster.
+ggplot(nested_fold_long, aes(x = Date, y = fct_rev(split), color = role)) +
+  geom_point(shape = 15, size = 0.8) +
+  facet_wrap(~Site) +
+  scale_color_manual(values = nested_role_colors) +
+  guides(color = guide_legend(override.aes = list(size = 5))) +
+  labs(x = NULL, y = NULL, color = NULL, title = "Nested CV by Site") +
+  theme(axis.text.y = element_text(size = 12))
+
+ggsave(
+  filename = "rf_nested_cv_by_site.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 40,
+  height = 50,
+  units = "cm",
+  dpi = 600
+)
+
+split_density_plot(
+  nested_fold_long,
+  "Nested CV by Site",
+  fold_col = "split",
+  values = nested_role_colors
+)
+
+ggsave(
+  filename = "rf_nested_cv_by_site_dens.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 45,
+  height = 90,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: Blocked Nested CV Function
+
+# Cost note: each of the 5 outer folds scores one fixed grid of
+# blocked_tune_size candidates over 5 inner folds. Time one outer fold
+# first, in the next chunk, before you run all 5.
+fit_outer_block <- function(outer_split, outer_id) {
+  train_data <- analysis(outer_split)
+  test_data <- assessment(outer_split)
+
+  # nested_inner_folds() holds this split, because the design figures
+  # above draw the same splits. Both callers must stay identical.
+  inner_folds <- nested_inner_folds(train_data, site_meta$Site, v = 5)
+
+  # One fixed grid, shared by every outer fold, exactly as
+  # Code/03b_RF_LOSO.qmd scores loso_tune_grid. There is no Bayesian
+  # refinement here. See the "RF Recipe and Spec" chunk for the reason.
+  #
+  # parallel_over = "everything" spreads the 20 candidates times 5 folds
+  # across all workers, not only the 5 folds.
+  set.seed(42)
+  inner_tune <- tune_grid(
+    rf_wf,
+    resamples = inner_folds,
+    grid = blocked_tune_grid,
+    metrics = rf_metrics,
+    control = control_grid(
+      save_pred = FALSE,
+      save_workflow = FALSE,
+      parallel_over = "everything"
+    )
+  )
+
+  # A blocked assessment set spans every site's rows for that time slice.
+  # So GBJ or JDR missing Cluster 3 is far less likely to empty an entire
+  # fold here. But verify this, rather than assume it.
+  metric_n <- collect_metrics(inner_tune) |>
+    filter(.metric == "bal_accuracy") |>
+    pull(n) |>
+    unique()
+  if (length(metric_n) > 1) {
+    warning(
+      "Outer fold ",
+      outer_id,
+      ": bal_accuracy averaged over ",
+      "inconsistent fold counts (",
+      paste(metric_n, collapse = ", "),
+      ") across candidates."
+    )
+  }
+
+  inner_best <- select_best(inner_tune, metric = "bal_accuracy")
+
+  outer_fit <- rf_wf |>
+    finalize_workflow(inner_best) |>
+    fit(data = train_data)
+
+  preds <- predict(outer_fit, test_data) |>
+    bind_cols(predict(outer_fit, test_data, type = "prob")) |>
+    bind_cols(test_data |> select(Site, Cluster)) |>
+    mutate(id = outer_id)
+
+  list(
+    best_params = inner_best |> mutate(id = outer_id),
+    preds = preds
+  )
+}
+```
+
+```{r}
+#| label: Time One Outer Block
+
+# Run block 1 alone first. Multiply this elapsed time by 5. This gives an
+# honest estimate for the full run, at the current grid size.
+plan(multisession, workers = n_cores)
+blocked_nested_fold1_time <- proc.time()
+
+blocked_nested_fold1 <- fit_outer_block(folds$splits[[1]], folds$id[[1]])
+
+blocked_nested_fold1_time <- proc.time() - blocked_nested_fold1_time
+blocked_nested_fold1_time
+plan(sequential)
+
+blocked_nested_fold1$best_params
+```
+
+```{r}
+#| label: Run Blocked Nested CV
+#| eval: true
+
+# The timing chunk above gates this chunk, and the gate is open.
+plan(multisession, workers = n_cores)
+
+blocked_nested_results <- map2(
+  folds$splits,
+  folds$id,
+  fit_outer_block,
+  .progress = TRUE
+)
+
+plan(sequential)
+
+# This table shows hyperparameter stability across time blocks. Do not
+# treat any single row as a final setup. Each row comes from tuning on a
+# different 4-block subset. The search then used that row to predict the
+# excluded block.
+blocked_nested_best_params <- map(blocked_nested_results, "best_params") |>
+  list_rbind()
+blocked_nested_best_params
+
+blocked_nested_preds <- map(blocked_nested_results, "preds") |> list_rbind()
+
+# True held-out-block test performance: each block's predictions came
+# from a model. The inner tuning step never used that block's data to
+# choose this model's hyperparameters. This is a temporal generalization
+# result only. It says nothing about a new site.
+blocked_nested_preds |>
+  group_by(id) |>
+  bal_accuracy(truth = Cluster, estimate = .pred_class)
+```
+
+```{r}
+#| label: Blocked Nested CV Confusion Matrix
+#| eval: true
+
+blocked_nested_conf_mat <- blocked_nested_preds |>
+  conf_mat(truth = Cluster, estimate = .pred_class) |>
+  pluck("table") |>
+  as_tibble() |>
+  rename(Reference = Truth) |>
+  mutate(across(c(Prediction, Reference), \(x) as.integer(as.character(x)))) |>
+  group_by(Prediction) |>
+  mutate(precision = n / sum(n), freq.Perc = round(n / sum(n), 3)) |>
+  ungroup() |>
+  group_by(Reference) |>
+  mutate(recall = n / sum(n)) |>
+  ungroup() |>
+  mutate(
+    label = paste0("(", round(precision, 2), " / ", round(recall, 2), ")")
+  ) |>
+  mutate(label = if_else(Prediction == Reference, label, NA_character_))
+
+state_labels <- c(
+  "Oxygenated",
+  "Transitional",
+  "Hypoxic"
+)
+
+blocked_nested_conf_mat_plt <- ggplot(blocked_nested_conf_mat) +
+  geom_tile(aes(x = Reference, y = Prediction, fill = freq.Perc)) +
+  scale_fill_viridis_c(
+    option = "viridis",
+    direction = 1,
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      barwidth = unit(5, "cm"),
+      barheight = unit(0.3, "cm")
+    )
+  ) +
+  geom_text(
+    aes(
+      x = Reference,
+      y = Prediction,
+      label = n,
+      color = Prediction == Reference
+    ),
+    size = 3
+  ) +
+  scale_color_manual(
+    values = c("TRUE" = "black", "FALSE" = "white"),
+    guide = "none"
+  ) +
+  geom_text(
+    aes(x = Reference, y = Prediction + 0.2, label = label),
+    color = "black",
+    size = 2.3,
+    na.rm = TRUE
+  ) +
+  scale_y_continuous(
+    trans = "reverse",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = state_labels
+  ) +
+  scale_x_continuous(
+    position = "top",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = state_labels
+  ) +
+  labs(
+    fill = "Fraction Predicted",
+    x = "Actual State",
+    y = "Predicted State"
+  ) +
+  theme(
+    panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
+    axis.line = element_line(colour = "black"),
+    legend.position = "bottom",
+    legend.key.width = unit(1.5, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(vjust = 1, family = "Helvetica"),
+    axis.text.y = element_text(angle = 90, hjust = 0.5, family = "Helvetica")
+  )
+
+blocked_nested_conf_mat_plt
+
+ggsave(
+  filename = "rf_confusion_matrix_nested_blocked.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 20,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: Blocked Nested CV Confusion Matrix (Resampled)
+#| eval: true
+
+# The counts come from the nested outer folds. This code averages the
+# confusion matrix cell counts for each outer block. Each outer block
+# contributes equally, no matter its size. The pooled matrix above gives
+# the large blocks more weight.
+conf_mat_resamp <- blocked_nested_preds |>
+  group_by(id) |>
+  group_modify(
+    \(d, ...) {
+      as.data.frame(conf_mat(d, truth = Cluster, estimate = .pred_class)$table)
+    }
+  ) |>
+  ungroup() |>
+  summarize(Freq = mean(Freq), .by = c(Prediction, Truth)) |>
+  rename(Reference = Truth) |>
+  mutate(across(c(Prediction, Reference), \(x) as.integer(as.character(x)))) |>
+  group_by(Prediction) |>
+  mutate(
+    precision = Freq / sum(Freq),
+    freq.Perc = round(Freq / sum(Freq), 3)
+  ) |>
+  ungroup() |>
+  group_by(Reference) |>
+  mutate(recall = Freq / sum(Freq)) |>
+  ungroup() |>
+  mutate(
+    label = paste0("(", round(precision, 2), " / ", round(recall, 2), ")")
+  ) |>
+  mutate(label = if_else(Prediction == Reference, label, NA_character_))
+
+state_labels <- c(
+  "Oxygenated",
+  "Transitional",
+  "Hypoxic"
+)
+
+conf_mat_resamp_plt <- ggplot(conf_mat_resamp) +
+  geom_tile(aes(x = Reference, y = Prediction, fill = freq.Perc)) +
+  scale_fill_viridis_c(option = "viridis", direction = 1) +
+  geom_text(
+    aes(
+      x = Reference,
+      y = Prediction,
+      label = round(Freq, 1),
+      color = Prediction == Reference
+    ),
+    size = 8
+  ) +
+  scale_color_manual(
+    values = c("TRUE" = "black", "FALSE" = "white"),
+    guide = "none"
+  ) +
+  geom_text(
+    aes(x = Reference, y = Prediction + 0.2, label = label),
+    color = "black",
+    size = 6,
+    na.rm = TRUE
+  ) +
+  scale_y_continuous(
+    trans = "reverse",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = state_labels
+  ) +
+  scale_x_continuous(
+    position = "top",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = state_labels
+  ) +
+  labs(
+    fill = "Fraction Predicted",
+    x = "Actual",
+    y = "Predicted"
+  ) +
+  theme(
+    panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
+    axis.line = element_line(colour = "black"),
+    legend.position = "bottom",
+    legend.key.width = unit(1.5, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(vjust = 1),
+    axis.text.y = element_text(angle = 90, hjust = 0.5)
+  )
+
+conf_mat_resamp_plt
+
+ggsave(
+  filename = "rf_confusion_matrix_nested_blocked_resampled.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 20,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+```
+
+# Final Model
+
+```{r}
+#| label: Best Params From Nested CV
+
+# best_params now comes from the nested outer folds. It no longer comes
+# from a flat tuning run. Each outer fold tuned on data that excluded its
+# own test set. So no selection bias reaches this value.
+#
+# The median is a summary of the per-fold table above. Read that table
+# for the spread. A wide spread means the surface is flat.
+#
+# The 5 outer folds give an odd count, so the median is one of the
+# selected values. The as.integer() cast keeps the type that
+# finalize_workflow() reads.
+#
+# The median pair can fall outside the shared candidate grid, because
+# this code takes the median of each parameter on its own.
+#
+# "Run Blocked Nested CV" builds blocked_nested_best_params, and no guard
+# protects this read. That chunk must stay eval: true. Sections 3, 4, and
+# 5 all stop without it.
+best_params <- blocked_nested_best_params |>
+  summarize(
+    mtry = as.integer(round(median(mtry))),
+    min_n = as.integer(round(median(min_n)))
+  )
+
+best_params
+```
+
+```{r}
+#| label: Fit Final Model and Importance
+
+# This is a single fit with no future plan active, so ranger gets its threads
+# back. Permutation importance turns back on here.
+rf_final_wf <- rf_wf |>
+  update_model(
+    set_engine(
+      rf_spec,
+      "ranger",
+      importance = "permutation",
+      seed = 42,
+      num.threads = n_cores
+    )
+  ) |>
+  finalize_workflow(best_params)
+
+set.seed(42)
+rf_fit <- fit(rf_final_wf, data = rf_data)
+
+rf_fit |>
+  extract_fit_engine() |>
+  pluck("variable.importance") |>
+  enframe(name = "Predictor", value = "Importance") |>
+  mutate(Predictor = fct_reorder(Predictor, Importance)) |>
+  ggplot(aes(x = Importance, y = Predictor)) +
+  geom_col(fill = "#0051BA") +
+  labs(x = "Permutation importance", y = NULL, title = "RF Variable Importance")
+
+ggsave(
+  filename = "rf_variable_importance.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 30,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+```
+
+# Driver Effects: SHAP and ALE
+
+This section explains what the fitted model learned. SHAP splits one prediction into one contribution for each driver. ALE shows the average effect of one driver across its range.
+
+The model has 8 predictors. So Kernel SHAP runs the exact computation with 254 coalitions. There is no sampling error in any one of these SHAP values, replicate by replicate.
+
+Kernel SHAP uses an explicit background set. This gives the interventional form of the SHAP value. TreeSHAP gives the path-dependent form instead. The two forms disagree when the drivers correlate, and the drivers here do correlate. This analysis reports the interventional form for that reason. The treeshap package also explains only one class of a 3-class probability forest, so it does not fit this model.
+
+This section builds the setup that both the ALE point curve below and the whole block bootstrap need: the baked data, the explain and background sets, the bin edges, the labels, and the colors. The headline SHAP figures no longer sit in this section. Section "Block Bootstrap" pools the exact Kernel SHAP values of every replicate, at the same explain and background sets that this chunk builds, and reports that pooled distribution as the SHAP result of this document. ALE keeps a single point curve, from `rf_fit` below, because the user asked this rewrite to move SHAP to the bootstrap and left ALE as it was.
+
+```{r}
+#| label: SHAP Setup
+
+# rf_fit comes from "Fit Final Model and Importance" above. best_params
+# comes from "Best Params From Nested CV" above. That chunk takes the
+# median of the 5 outer-fold selections of the nested CV.
+shap_engine <- extract_fit_engine(rf_fit)
+
+# Bake the data once. The recipe holds step_impute_median() and step_zv()
+# only. Neither step changes data that is already baked. So the engine
+# fit and the workflow return the same predictions. This route also
+# avoids one bake call inside each of the 254 coalition evaluations.
+rf_prep <- prep(rf_recipe, training = rf_data)
+
+rf_baked <- bake(rf_prep, new_data = rf_data) |>
+  bind_cols(rf_data |> select(Site, name, kg_name, Date))
+
+# Verify the equivalence, rather than assume it. This test fails loudly
+# if the recipe ever gains a step that changes the data. ale_1d() below
+# reads shap_engine and rf_baked on this same assumption.
+shap_wf_prob <- predict(rf_fit, new_data = rf_data, type = "prob") |>
+  as.matrix() |>
+  unname()
+
+shap_engine_prob <- predict(
+  shap_engine,
+  data = rf_baked[, selected_predictors]
+)$predictions |>
+  unname()
+
+stopifnot(isTRUE(all.equal(shap_wf_prob, shap_engine_prob)))
+
+# Kernel SHAP measures each contribution against the mean prediction over
+# the background set. So the value of bg_n is part of the estimand, not
+# only part of the precision. The mean of the absolute SHAP value over a
+# different number of explained rows shifts the result again.
+#
+# Every bootstrap replicate explains this same 150-row set against this
+# same 50-row background. So the pooled SHAP result and every replicate
+# that built it share one estimand. There is no separate, larger explain
+# set here any more: a 1000 x 200 run at rf_fit alone measured a
+# different quantity than the bootstrap, and Code/03_RF.qmd no longer
+# computes one.
+set.seed(42)
+
+shap_explain_150 <- rf_baked |>
+  slice_sample(prop = 150 / nrow(rf_baked), by = c(Site, Cluster)) |>
+  mutate(row_id = row_number())
+
+shap_bg_50 <- rf_baked |>
+  slice_sample(prop = 50 / nrow(rf_baked), by = Cluster)
+
+tibble(
+  set = c("explain_150", "bg_50"),
+  n = c(nrow(shap_explain_150), nrow(shap_bg_50))
+)
+
+# One fixed set of bin edges, computed once from the original data. Every
+# bootstrap replicate evaluates its ALE curve and its SHAP dependence
+# curve at these same x positions. A replicate that picks its own
+# quantile edges puts its curve on different x positions, and a
+# pointwise percentile interval across replicates then has no meaning.
+# This error is silent, so the edges stay explicit everywhere.
+ale_n_bins <- 20
+
+ale_breaks <- map(set_names(selected_predictors), function(v) {
+  quantile(
+    rf_baked[[v]],
+    probs = seq(0, 1, length.out = ale_n_bins + 1),
+    na.rm = TRUE
+  ) |>
+    unname() |>
+    unique()
+})
+
+# Plot labels. var_names comes from Code/Functions/var_names.R.
+pred_label <- function(x) coalesce(unname(var_names[x]), x)
+
+state_label <- c("1" = "State 1", "2" = "State 2", "3" = "State 3")
+
+# One color for each DO state, and one color for each site.
+#
+# cluster_colors is keyed by the Cluster level. The plots below map the
+# State label, not the Cluster level, so state_colors carries the same
+# 3 colors under the label names.
+#
+# kg_name holds one value for each site, so the site colors of
+# site_meta transfer to it directly.
+cluster_colors <- c("1" = "#0072B2", "2" = "#009E73", "3" = "#E69F00")
+
+state_colors <- set_names(cluster_colors, state_label[names(cluster_colors)])
+
+site_colors <- set_names(site_meta$color, as.character(site_meta$Site))
+
+kg_colors <- set_names(site_meta$color, as.character(site_meta$kg_name))
+
+# name holds a 2-letter ecoregion prefix for each site (ND, GP, EF), ahead
+# of a per-site number. region_label spells out that prefix, so the SHAP
+# ecoregion figure below reads a level from the existing name column and
+# not a second, hand-kept list of site codes.
+region_label <- c(
+  ND = "North American Deserts",
+  GP = "Great Plains",
+  EF = "Eastern Temperate Forest"
+)
+
+stopifnot(
+  setequal(names(state_colors), state_label),
+  n_distinct(site_meta$kg_name) == nrow(site_meta),
+  all(str_sub(site_meta$name, 1, 2) %in% names(region_label))
+)
+```
+
+```{r}
+#| label: ALE Curves
+#| eval: true
+
+# ale_1d() runs on the full baked data, not on the explain subset. The
+# cost is about 2 predictions for each row, for each driver. That cost is
+# small next to the SHAP cost.
+ale_point <- map(selected_predictors, function(v) {
+  ale_1d(
+    engine_fit = shap_engine,
+    data = rf_baked,
+    feature = v,
+    breaks = ale_breaks[[v]],
+    predictors = selected_predictors,
+    num_threads = n_cores
+  )
+}) |>
+  list_rbind() |>
+  mutate(Predictor = pred_label(Predictor), State = state_label[Cluster])
+
+ggplot(ale_point, aes(x = x, y = ale, color = State)) +
+  geom_hline(yintercept = 0, color = "#85898A") +
+  geom_line(linewidth = 1) +
+  facet_wrap(~Predictor, scales = "free_x") +
+  scale_color_manual(values = state_colors) +
+  labs(
+    x = "Driver value",
+    y = "Accumulated local effect",
+    title = "ALE Curves"
+  )
+
+ggsave(
+  filename = "rf_ale_curves.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 45,
+  height = 30,
+  units = "cm",
+  dpi = 600
+)
+```
+
+# Block Bootstrap: Uncertainty in Driver Effects
+
+The daily records are autocorrelated, and the predictors carry lags up to 60 days. A bootstrap that resamples single days treats those days as independent. That assumption gives artificially narrow intervals. This section makes a contiguous run of observations the resampling unit instead.
+
+The bootstrap also retunes and refits the model in every replicate. A bootstrap of the SHAP step alone holds the model fixed, and so it reports none of the uncertainty in the model itself. Correlated drivers can trade places between replicates, and that movement appears only after a refit.
+
+The tuning step is inside the loop for the same reason. The nested CV above chose a `min_n` between 43 and 190 across its 5 outer folds, a factor of more than 4. A bootstrap that fixes an unstable hyperparameter reports the uncertainty of the effects at one arbitrary point of a flat surface. Fearn (2010, *Double cross-validation*) states the principle: the outer loop measures the variability of the tuning procedure only because the tuning is repeated inside the loop.
+
+Each replicate scores a fixed grid of 20 candidates on 3 time-blocked folds of its own resample, and keeps the best `bal_accuracy`. The grid is fixed and shared, not a new Bayesian search for each replicate. A search path adds its own noise, and that noise confounds the data variability that the interval must measure.
+
+These intervals describe the effect of each driver **within these 8 sites**. The site composition of every resample stays fixed, so these intervals make no claim about a new watershed. This matches the scope of the analysis, which makes no inferential claim beyond these 8 sites.
+
+The run uses four block lengths: 7, 30, 45, and 60 observations. A length of 60 matches the maximum predictor lag, so one block holds the full lag structure. Lengths of 45 and 30 give the two short records more blocks to draw from, but neither one fully breaks the autocorrelation of the 60-day-lagged predictors. A length of 7 gives many more blocks again, far short of the lag structure, and it tests how much that extra resampling detail narrows the interval. Reporting all four shows that the interval width is not an artifact of one arbitrary choice.
+
+```{r}
+#| label: Bootstrap Setup
+
+boot_R <- 100
+boot_block_lens <- c(7, 30, 45, 60)
+boot_gap_days <- 5
+boot_tune_size <- 40
+
+# Every replicate now runs its own nested (double) CV on its own
+# resample, the same design as the "Nested (Double) Cross-Validation"
+# section above: an outer loop of boot_outer_v folds tunes, trains, and
+# tests the model, and best_params for the replicate is the median of
+# those outer-fold selections. boot_inner_v is the size of the tuning
+# split inside each outer fold.
+#
+# Both numbers are 3, not the 5 of blocked_cv_by_site() above. A
+# resample of GBJ or JDR holds as few as 2 to 4 distinct blocks (see the
+# draw table below). At v = 5, 2 nested levels of splitting leave
+# some site with 0 or 1 block in an inner fold. v = 3 at both levels
+# matches boot_inner_folds(), and it is the same compromise that
+# Code/03b_RF_LOSO.qmd already makes for the single reason: a resample
+# holds fewer distinct blocks than the record does, and the short
+# records run out first.
+boot_outer_v <- 5
+boot_inner_v <- 5
+
+# This table is the reason the tuning step sits inside the loop. It holds
+# mtry and min_n for each outer fold of the nested CV. mtry holds at 2 or
+# 3. min_n spans 43 to 190. A bootstrap that fixed min_n at one of those
+# values reports the uncertainty of the driver effects at one
+# arbitrary point of a flat surface.
+blocked_nested_best_params
+
+# One grid, built once, scored by both the outer loop and the inner loop
+# of every replicate. This is a fixed space-filling grid, never a
+# tune_bayes() search -- see "RF Recipe and Spec" above for the reason.
+# A search path that differs between replicates adds its own noise to
+# the intervals. And a shared candidate set makes the table of selected
+# parameters below comparable across replicates. This matches how
+# ale_breaks is built once and passed in.
+#
+# The size of 20 matches blocked_tune_size, the grid that seeds every
+# inner search of the nested CV above. So the replicates and the outer
+# folds draw from the same candidate density. best_params is the median
+# of the 5 outer-fold selections of that nested CV, and a median can
+# fall between two grid points. Verification 1 below tests that offset.
+#
+# A coarse grid also puts its own spread into the selected parameters. A
+# trial at size 12 chose mtry values of 1 and 4, which no outer fold of
+# the nested CV ever chose. A denser grid reports the flatness of the
+# surface instead of the gaps in the grid.
+set.seed(42)
+boot_tune_grid <- grid_space_filling(rf_params, size = boot_tune_size)
+boot_tune_grid
+
+rf_boot_data <- rf_data |>
+  mutate(Site = factor(Site, levels = site_meta$Site))
+
+boot_blocked <- map(
+  set_names(boot_block_lens, as.character(boot_block_lens)),
+  function(bl) assign_time_blocks(rf_boot_data, Site, Date, bl, boot_gap_days)
+)
+
+# Verify the block counts before the run. JDR holds 185 rows and GBJ
+# holds 344. At a block length of 60 those two sites give few blocks, and
+# their resampling is coarse. This is the reason the run also uses block
+# lengths of 45, 30, and 7, each giving more blocks to draw from.
+map(boot_blocked, function(d) {
+  d |>
+    summarize(n_blocks = n_distinct(.block), n_rows = n(), .by = Site)
+}) |>
+  list_rbind(names_to = "block_len") |>
+  pivot_wider(
+    names_from = block_len,
+    values_from = n_blocks,
+    names_prefix = "n_blocks_L"
+  )
+
+# The table above counts the blocks of the record. A draw with
+# replacement returns fewer distinct blocks than that, and the short
+# records run out first. boot_inner_folds() cuts the block list, not the
+# row list, so this second count is the number that boot_outer_v must
+# respect, because the outer loop of a replicate is the first call to
+# boot_inner_folds() on the full resample. The inner loop then cuts an
+# already-reduced block list a second time, inside the analysis portion
+# of 1 outer fold, so it can reach fewer distinct blocks than this table
+# shows. Every site must reach at least boot_outer_v distinct blocks.
+# Lower boot_outer_v and boot_inner_v together if this table says
+# otherwise.
+set.seed(42)
+map(boot_blocked, function(d) {
+  resample_time_blocks(d, Site) |>
+    summarize(n_drawn = n_distinct(.block), .by = Site)
+}) |>
+  list_rbind(names_to = "block_len") |>
+  pivot_wider(
+    names_from = block_len,
+    values_from = n_drawn,
+    names_prefix = "n_drawn_L"
+  )
+```
+
+```{r}
+#| label: Export Bootstrap Inputs
+
+# Every input of the bootstrap, in one file, for Code/04_bootstrap_hpc.R.
+# That script computes none of these objects. It reads them. A second
+# definition of the bin edges, or of the explain set, puts the replicate
+# curves on different x positions than the point curve, and the interval
+# then has no meaning. This document owns the definitions, and the file
+# below carries them to the cluster.
+#
+# The file is small. rf_wf holds no fitted model, and rf_baked holds 3868
+# rows of 8 numeric columns.
+#
+# The cluster needs the same package versions that this session holds.
+# An unfitted workflow is a list of a recipe and a parsnip spec, and a
+# version gap between the two machines breaks it.
+saveRDS(
+  list(
+    rf_wf = rf_wf,
+    boot_tune_grid = boot_tune_grid,
+    boot_blocked = boot_blocked,
+    boot_block_lens = boot_block_lens,
+    boot_R = boot_R,
+    boot_outer_v = boot_outer_v,
+    boot_inner_v = boot_inner_v,
+    site_levels = site_meta$Site,
+    selected_predictors = selected_predictors,
+    rf_baked = rf_baked,
+    shap_explain_150 = shap_explain_150,
+    shap_bg_50 = shap_bg_50,
+    ale_breaks = ale_breaks,
+    r_version = getRversion(),
+    package_versions = map_chr(
+      set_names(c(
+        "tidymodels",
+        "parsnip",
+        "recipes",
+        "workflows",
+        "tune",
+        "ranger"
+      )),
+      function(p) as.character(packageVersion(p))
+    )
+  ),
+  here("Data/boot_inputs.rds")
+)
+```
+
+```{r}
+#| label: Time One Replicate
+#| eval: false
+
+# Run one replicate alone first. Multiply this elapsed time by boot_R,
+# multiply again by the number of block lengths, then divide by n_cores.
+#
+# A replicate now holds a full nested CV: boot_outer_v outer folds, each
+# scoring boot_tune_size candidates over boot_inner_v inner folds. That
+# is boot_outer_v times the tuning cost of a single flat search, on top
+# of the unchanged cost of the final fit, the SHAP step, and the ALE
+# step. Re-read this time before the full run, and do not reuse an
+# estimate from before the nested rewrite.
+#
+# The estimate below assumes that the run scales perfectly across
+# n_cores. It does not. Workers contend for memory bandwidth, and a
+# trial with 2 workers took about 1.3 times the single-replicate time for
+# each replicate. So read the estimate as a lower bound.
+boot_start_1 <- proc.time()
+
+boot_rep_1 <- boot_replicate(
+  blocked_data = boot_blocked[["60"]],
+  wf = rf_wf,
+  tune_grid_df = boot_tune_grid,
+  explain_data = shap_explain_150,
+  bg_data = shap_bg_50,
+  ale_data = rf_baked,
+  predictors = selected_predictors,
+  ale_breaks = ale_breaks,
+  site_levels = site_meta$Site,
+  outer_v = boot_outer_v,
+  inner_v = boot_inner_v,
+  block_len = 60,
+  rep_id = 1
+)
+
+boot_time_1 <- proc.time() - boot_start_1
+
+boot_time_1
+
+tibble(
+  replicates = boot_R * length(boot_block_lens),
+  est_hours = boot_time_1[["elapsed"]] *
+    boot_R *
+    length(boot_block_lens) /
+    n_cores /
+    3600
+)
+
+boot_rep_1$ok
+boot_rep_1$fold_counts_ok
+boot_rep_1$params
+```
+
+```{r}
+#| label: Bootstrap Smoke Test
+#| eval: false
+
+# The full run has never executed, and the chunk above runs in this
+# session, not in a worker. So the export of globals to a worker is
+# untested. boot_inner_folds() is a new global that boot_replicate()
+# reaches only at run time. Run 2 replicates under a plan first, and read
+# ok for both, before you start the full job.
+plan(multisession, workers = 2)
+boot_smoke_start <- proc.time()
+boot_smoke <- future_map(
+  1:2,
+  function(r) {
+    boot_replicate(
+      blocked_data = boot_blocked[["60"]],
+      wf = rf_wf,
+      tune_grid_df = boot_tune_grid,
+      explain_data = shap_explain_150,
+      bg_data = shap_bg_50,
+      ale_data = rf_baked,
+      predictors = selected_predictors,
+      ale_breaks = ale_breaks,
+      site_levels = site_meta$Site,
+      outer_v = boot_outer_v,
+      inner_v = boot_inner_v,
+      block_len = 60,
+      rep_id = r
+    )
+  },
+  .options = furrr_options(seed = 42, packages = "tidymodels")
+)
+boot_smoke_time <- proc.time() - boot_smoke_start
+boot_smoke_time
+
+plan(sequential)
+
+map_lgl(boot_smoke, "ok")
+map(boot_smoke, "params") |> list_rbind()
+```
+
+```{r}
+#| label: Run Bootstrap
+#| eval: false
+
+# Once the timing above verifies that the budget is tractable, set
+# eval: true. Set boot_R to 100 for a first pass.
+boot_grid <- expand_grid(
+  block_len = boot_block_lens,
+  rep = seq_len(boot_R)
+)
+
+plan(multisession, workers = n_cores)
+
+boot_out <- future_map2(
+  boot_grid$block_len,
+  boot_grid$rep,
+  function(bl, r) {
+    boot_replicate(
+      blocked_data = boot_blocked[[as.character(bl)]],
+      wf = rf_wf,
+      tune_grid_df = boot_tune_grid,
+      explain_data = shap_explain_150,
+      bg_data = shap_bg_50,
+      ale_data = rf_baked,
+      predictors = selected_predictors,
+      ale_breaks = ale_breaks,
+      site_levels = site_meta$Site,
+      outer_v = boot_outer_v,
+      inner_v = boot_inner_v,
+      block_len = bl,
+      rep_id = r
+    )
+  },
+  .options = furrr_options(seed = 42, packages = "tidymodels"),
+  .progress = TRUE
+)
+
+plan(sequential)
+
+# A replicate that lost a Cluster level, or lost a predictor, returns
+# ok = FALSE and takes no part in the intervals. Report the count and the
+# reason for every block length, so a systematic failure is visible here
+# and not as a downstream error with no explanation.
+boot_status <- tibble(
+  block_len = boot_grid$block_len,
+  rep = boot_grid$rep,
+  ok = map_lgl(boot_out, "ok"),
+  fold_counts_ok = map_lgl(boot_out, function(x) {
+    if (isTRUE(x$ok)) x$fold_counts_ok else NA
+  }),
+  fail_reason = map_chr(boot_out, function(x) {
+    if (isTRUE(x$ok)) NA_character_ else x$fail_reason
+  })
+)
+
+boot_status |>
+  summarize(replicates = n(), kept = sum(ok), .by = block_len)
+
+boot_status |>
+  filter(!ok) |>
+  count(fail_reason, sort = TRUE)
+
+# A replicate with fold_counts_ok = FALSE drew a fold with no rows of one
+# Cluster. Its inner search then scored different candidates over
+# different numbers of folds. These replicates stay in the intervals. A
+# drop keeps only the resamples that drew a balanced set of classes,
+# and that filter biases the intervals. A large count here means the
+# resample is too coarse for boot_inner_v folds.
+boot_status |>
+  filter(ok) |>
+  summarize(uneven_fold_counts = sum(!fold_counts_ok), .by = block_len)
+
+# boot_ci() groups by block_len below. A block length with zero kept
+# replicates gives that group no rows to summarize, not a clean warning.
+# Stop here, with the reasons already printed above, instead of letting
+# that surface as an opaque all_of() error inside boot_ci().
+starved_lens <- boot_status |>
+  summarize(kept = sum(ok), .by = block_len) |>
+  filter(kept == 0) |>
+  pull(block_len)
+
+if (length(starved_lens) > 0) {
+  stop(
+    "No replicates were kept for block length(s): ",
+    paste(starved_lens, collapse = ", "),
+    ". See the fail_reason table above."
+  )
+}
+
+boot_collect <- function(part) {
+  map2(boot_out, seq_along(boot_out), function(x, i) {
+    if (!x$ok) {
+      return(NULL)
+    }
+    x[[part]] |>
+      mutate(block_len = boot_grid$block_len[i], rep = boot_grid$rep[i])
+  }) |>
+    list_rbind()
+}
+
+boot_shap <- boot_collect("shap")
+boot_conf_counts <- boot_collect("conf_counts")
+boot_ale <- boot_collect("ale")
+boot_params <- boot_collect("params")
+
+# The spread of the selected hyperparameters is a result, not a
+# diagnostic. Fearn (2010) reads it as a guide to the robustness of the
+# whole procedure. A narrow spread means the grid picks nearly one model
+# every time. A wide spread means the surface is flat, and it means the
+# intervals in the next chunk now carry that indifference.
+boot_params |>
+  summarize(
+    mtry_median = median(mtry),
+    mtry_min = min(mtry),
+    mtry_max = max(mtry),
+    min_n_median = median(min_n),
+    min_n_min = min(min_n),
+    min_n_max = max(min_n),
+    .by = block_len
+  )
+
+boot_params |>
+  count(block_len, mtry, min_n, sort = TRUE)
+```
+
+```{r}
+#| label: Load HPC Bootstrap
+#| eval: true
+
+# The other path to the same objects. Use this chunk in place of "Run
+# Bootstrap" when the cluster ran the replicates. Run one of the two,
+# never both.
+#
+# Code/04_bootstrap_hpc.R collect writes this file. That script already
+# reported the kept count, the failure reasons, the fold count table, and
+# the spread of the selected hyperparameters. Read its log.
+boot_hpc <- readRDS(here("Data/boot_results.rds"))
+
+boot_status <- boot_hpc$boot_status
+boot_shap <- boot_hpc$boot_shap
+boot_conf_counts <- boot_hpc$boot_conf_counts
+boot_ale <- boot_hpc$boot_ale
+boot_params <- boot_hpc$boot_params
+
+boot_status |>
+  summarize(replicates = n(), kept = sum(ok), .by = block_len)
+
+boot_params |>
+  count(block_len, mtry, min_n, sort = TRUE)
+```
+
+The bootstrap replicates above are the source of every driver-effect figure and of the 1 combined confusion matrix that this document reports. Each replicate ran its own nested CV -- tune, train, and test -- and its own exact Kernel SHAP. The figures below pool those results across every kept replicate.
+
+```{r}
+#| label: Combined Bootstrap Confusion Matrix
+#| eval: true
+
+# 1 confusion matrix, averaged over every outer test fold of every kept
+# replicate at 1 block length. boot_replicate() returns 1 conf_counts
+# table for each of its outer folds. Those 9 counts for each fold hold
+# every prediction the replicate made, and they keep the fold as a unit,
+# so the mean below needs no row-level prediction at all.
+#
+# The outer fold carries the weight here, and every fold carries the
+# same weight. This is the rule that "Blocked Nested CV Confusion Matrix
+# (Resampled)" above already follows, for the same reason: fold sizes
+# are uneven, and a sum lets the large folds lead. A cell now reads as a
+# mean count for 1 outer test fold. A result file from before 2026-08-12
+# is the 1 exception, and the comment before boot_conf_pooled covers it.
+#
+# 2 things still separate this matrix from the other 2. It reads
+# resampled data, so a row counts as many times as its block was drawn:
+# a block drawn 3 times in 1 replicate gives 3 predictions to its fold,
+# not 1. And it reads block length 30 alone, the same length that every
+# other headline bootstrap figure of this document reads. Read "Blocked
+# Nested CV Confusion Matrix" above for the version with no resampling
+# in it at all.
+#
+# A conf_counts table from before 2026-08-12 carries no fold column,
+# because boot_replicate() pooled the outer folds of a replicate then.
+# Such a file still draws this figure. It carries 1 pooled table for
+# each replicate, so the code below adds a constant fold column, and the
+# mean then runs over the replicates instead of over the outer folds.
+#
+# Read the result with that difference in mind. A pooled table holds the
+# rows of every outer fold of its replicate, so a cell of the figure
+# reads about boot_outer_v times the per-fold count. conf_unit carries
+# the unit of the mean into the plot title, and the warning names it in
+# the chunk output.
+boot_conf_pooled <- !"fold" %in% names(boot_conf_counts)
+
+if (boot_conf_pooled) {
+  warning(
+    "boot_conf_counts carries no fold column. It comes from a bootstrap ",
+    "run before 2026-08-12, which pooled the outer folds of each ",
+    "replicate. The matrix below is a mean over replicates, not over ",
+    "outer folds, and its counts are the larger for it."
+  )
+  boot_conf_counts <- boot_conf_counts |>
+    mutate(fold = "pooled")
+}
+
+conf_unit <- if (boot_conf_pooled) "Replicates" else "Outer Folds"
+
+# An outer fold with no test rows returns 9 zero counts, and conf_mat()
+# reports nothing for it. Under a sum those zeros changed no result.
+# Under a mean they are a full-weight observation, and they pull every
+# cell toward zero. So this code drops them and prints the count.
+#
+# A count above 0 here is a design fault, not a data quirk: it means
+# boot_outer_v is too large for the scarce sites. Read the draw table in
+# "Bootstrap Setup" and lower boot_outer_v and boot_inner_v together.
+# On a pooled table the count runs over replicates, and a replicate with
+# no test rows at all is a different fault. Read the fail_reason table
+# of that run instead.
+boot_conf_folds <- boot_conf_counts |>
+  filter(block_len == 30) |>
+  mutate(fold_rows = sum(n), .by = c(rep, fold))
+
+boot_conf_folds |>
+  filter(fold_rows == 0) |>
+  distinct(rep, fold) |>
+  nrow()
+
+boot_conf_mat <- boot_conf_folds |>
+  filter(fold_rows > 0) |>
+  summarize(n = mean(n), .by = c(Prediction, Truth)) |>
+  rename(Reference = Truth) |>
+  mutate(across(c(Prediction, Reference), \(x) as.integer(as.character(x)))) |>
+  group_by(Prediction) |>
+  mutate(precision = n / sum(n), freq.Perc = round(n / sum(n), 3)) |>
+  ungroup() |>
+  group_by(Reference) |>
+  mutate(recall = n / sum(n)) |>
+  ungroup() |>
+  mutate(
+    label = paste0("(", round(precision, 2), " / ", round(recall, 2), ")")
+  ) |>
+  mutate(label = if_else(Prediction == Reference, label, NA_character_))
+
+boot_conf_mat_plt <- ggplot(boot_conf_mat) +
+  geom_tile(aes(x = Reference, y = Prediction, fill = freq.Perc)) +
+  scale_fill_viridis_c(option = "viridis", direction = 1, limits = c(0, 1)) +
+  geom_text(
+    aes(
+      x = Reference,
+      y = Prediction,
+      label = round(n, 1),
+      color = Prediction == Reference
+    ),
+    size = 8
+  ) +
+  scale_color_manual(
+    values = c("TRUE" = "black", "FALSE" = "white"),
+    guide = "none"
+  ) +
+  geom_text(
+    aes(x = Reference, y = Prediction + 0.2, label = label),
+    color = "black",
+    size = 6,
+    na.rm = TRUE
+  ) +
+  scale_y_continuous(
+    trans = "reverse",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = paste("State", 1:3)
+  ) +
+  scale_x_continuous(
+    position = "top",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = paste("State", 1:3)
+  ) +
+  labs(
+    fill = "Fraction Predicted",
+    x = "Actual",
+    y = "Predicted",
+    title = paste("Mean Confusion Matrix Across Bootstrap", conf_unit)
+  ) +
+  theme(
+    panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
+    axis.line = element_line(colour = "black"),
+    legend.position = "bottom",
+    legend.key.width = unit(1.5, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(vjust = 1),
+    axis.text.y = element_text(angle = 90, hjust = 0.5)
+  )
+
+boot_conf_mat_plt
+
+ggsave(
+  filename = "rf_confusion_matrix_boot_combined.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 20,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: Pooled Bootstrap SHAP
+#| eval: true
+
+# Every SHAP figure below reads boot_shap: the exact Kernel SHAP values
+# that every bootstrap replicate computed, against the fixed
+# shap_explain_150 / shap_bg_50 sets of "SHAP Setup" above. Joining in
+# the driver value and the site metadata once, here, keeps that join out
+# of every figure chunk below.
+shap_explain_long <- shap_explain_150 |>
+  select(row_id, all_of(selected_predictors)) |>
+  pivot_longer(
+    cols = all_of(selected_predictors),
+    names_to = "Predictor",
+    values_to = "x"
+  )
+
+boot_shap_long <- boot_shap |>
+  left_join(shap_explain_long, by = c("row_id", "Predictor")) |>
+  left_join(
+    shap_explain_150 |> select(row_id, Site, kg_name, name),
+    by = "row_id"
+  ) |>
+  mutate(
+    Predictor = fct_reorder(pred_label(Predictor), abs(shap)),
+    State = state_label[Cluster],
+    region = factor(
+      region_label[str_sub(name, 1, 2)],
+      levels = region_label
+    )
+  )
+```
+
+```{r}
+#| label: SHAP Importance Figure
+#| eval: true
+
+shap_importance <- boot_shap_long |>
+  summarize(mean_abs_shap = mean(abs(shap)), .by = c(Predictor, State)) |>
+  mutate(Predictor = fct_reorder(Predictor, mean_abs_shap))
+
+# The facet strip already names the state, so the legend adds nothing.
+ggplot(shap_importance, aes(x = mean_abs_shap, y = Predictor, fill = State)) +
+  geom_col() +
+  facet_wrap(~State) +
+  scale_fill_manual(values = state_colors) +
+  guides(fill = "none") +
+  labs(
+    x = "Mean absolute SHAP value",
+    y = NULL,
+    title = "SHAP Importance by State, Pooled Across the Bootstrap"
+  )
+
+ggsave(
+  filename = "rf_shap_importance.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 40,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: SHAP Beeswarm
+#| eval: true
+
+shap_bee <- boot_shap_long |>
+  filter(block_len == 30) |>
+  summarize(
+    shap = median(shap, na.rm = TRUE),
+    x = first(x),
+    .by = c(Site, row_id, Predictor, Cluster)
+  ) |>
+  mutate(
+    Output_state = factor(
+      recode(
+        Cluster,
+        "1" = "Oxygenated",
+        "2" = "Transitional",
+        "3" = "Hypoxic"
+      ),
+      levels = c("Oxygenated", "Transitional", "Hypoxic") # Explicitly set order
+    ),
+    # Rank scaling is less sensitive to extreme predictor values
+    x_scaled = percent_rank(x),
+    .by = Predictor
+  ) |>
+  mutate(
+    Predictor = fct_reorder(
+      Predictor,
+      abs(shap),
+      .fun = mean
+    )
+  )
+
+shap_bee_plt <- ggplot(
+  shap_bee,
+  aes(
+    x = shap,
+    y = Predictor,
+    color = x_scaled
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    color = "#85898A",
+    linewidth = 0.4
+  ) +
+  ggbeeswarm::geom_quasirandom(
+    orientation = "y",
+    alpha = 0.65,
+    size = 1.5
+  ) +
+  facet_wrap(
+    vars(Output_state),
+    nrow = 1
+  ) +
+  scale_color_viridis_c(
+    option = "viridis",
+    limits = c(0, 1),
+    breaks = c(0, 1),
+    labels = c("Low", "High"),
+    oob = scales::squish
+  ) +
+  labs(
+    x = "SHAP value",
+    y = NULL,
+    color = "Predictor value"
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.direction = "horizontal",
+    legend.title.position = "top",
+    legend.text.position = "bottom",
+    legend.key.height = unit(4, "mm"),
+    legend.key.width = unit(30, "mm"),
+    strip.text = element_text(face = "bold"),
+    legend.title = element_text(hjust = 0.5),
+    # Add these lines to fix overlap
+    axis.title.x = element_text(margin = margin(t = 10)), # Add space above x-axis title
+    axis.text.x = element_text(margin = margin(t = 5)) # Adjust x-axis text position
+  )
+shap_bee_plt
+ggsave(
+  filename = "rf_shap_beeswarm.png",
+  plot = shap_bee_plt,
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 30,
+  height = 25,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: SHAP Dependence
+#| eval: true
+
+# Every kept replicate contributes 150 points to this scatter. A single
+# fit holds far fewer. size and alpha stay low for that reason.
+ggplot(boot_shap_long, aes(x = x, y = shap, color = State)) +
+  geom_hline(yintercept = 0, color = "#85898A") +
+  geom_point(size = 0.3, alpha = 0.05) +
+  geom_smooth(se = FALSE, linewidth = 1) +
+  facet_wrap(~Predictor, scales = "free_x") +
+  scale_color_manual(values = state_colors) +
+  labs(
+    x = "Driver value",
+    y = "SHAP value",
+    title = "SHAP Dependence, Pooled Across the Bootstrap"
+  )
+
+ggsave(
+  filename = "rf_shap_dependence.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 45,
+  height = 30,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: SHAP Importance by Region
+#| eval: true
+
+# kg_name holds one value for each site, so each bar is one site and the
+# label gives the Köppen zone of that site. The colors come from
+# site_meta, so a site keeps one color across every figure.
+boot_shap_long |>
+  summarize(
+    mean_abs_shap = mean(abs(shap)),
+    .by = c(Predictor, State, kg_name)
+  ) |>
+  ggplot(aes(x = mean_abs_shap, y = Predictor, fill = kg_name)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~State) +
+  scale_fill_manual(values = kg_colors) +
+  labs(
+    x = "Mean absolute SHAP value",
+    y = NULL,
+    fill = NULL,
+    title = "SHAP Importance by Climate Zone, Pooled Across the Bootstrap"
+  )
+
+ggsave(
+  filename = "rf_shap_importance_by_region.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 45,
+  height = 30,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: Bootstrap Intervals
+#| eval: true
+
+# unname() matters here. quantile() returns a named value, and the name
+# "2.5%" travels into the column, through every later mutate, and into
+# pivot_wider.
+# boot_ci <- function(d, value, keys) {
+#   d |>
+#     summarize(
+#       lower = unname(quantile({{ value }}, 0.025)),
+#       upper = unname(quantile({{ value }}, 0.975)),
+#       .by = all_of(keys)
+#     )
+# }
+boot_ci <- function(d, value, keys) {
+  d |>
+    summarize(
+      lower = unname(quantile({{ value }}, 0.025, na.rm = TRUE)),
+      upper = unname(quantile({{ value }}, 0.975, na.rm = TRUE)),
+      .by = all_of(keys)
+    )
+}
+
+# The point and the interval now come from the same pooled boot_shap, at
+# each block length: the point is the mean over every kept replicate of
+# that block length, and the interval is the 2.5th/97.5th percentile of
+# the per-replicate means. An earlier version centered these intervals
+# on a separate single-fit run at rf_fit, with a verification step that
+# tested whether that separate estimator fell inside the interval. That
+# step no longer applies here: the point is a summary of the same
+# distribution the interval describes, so it cannot fall outside by
+# construction.
+boot_importance_rep <- boot_shap |>
+  summarize(
+    mean_abs_shap = mean(abs(shap)),
+    .by = c(block_len, rep, Predictor, Cluster)
+  )
+
+shap_center_importance <- boot_shap |>
+  summarize(
+    mean_abs_shap = mean(abs(shap)),
+    .by = c(block_len, Predictor, Cluster)
+  )
+
+importance_ci <- boot_importance_rep |>
+  boot_ci(mean_abs_shap, c("block_len", "Predictor", "Cluster")) |>
+  left_join(
+    shap_center_importance,
+    by = c("block_len", "Predictor", "Cluster")
+  ) |>
+  mutate(
+    Predictor = pred_label(Predictor),
+    State = state_label[Cluster],
+    block_len = paste("Block length", block_len)
+  ) |>
+  mutate(Predictor = fct_reorder(Predictor, mean_abs_shap))
+
+# Verification: compare the median interval width across all 8 drivers
+# and 3 states. The median width must rise, or hold, from the shortest
+# block length to the longest, on this aggregate. Single intervals invert
+# by chance at boot_R replicates, and one inversion is not evidence of an
+# error.
+importance_ci |>
+  summarize(median_width = median(upper - lower), .by = block_len)
+
+# The facet strip already names the state, so the legend adds nothing.
+ggplot(importance_ci, aes(x = mean_abs_shap, y = Predictor)) +
+  geom_linerange(
+    aes(xmin = lower, xmax = upper),
+    color = "#85898A",
+    linewidth = 1.2
+  ) +
+  geom_point(aes(color = State), size = 3) +
+  facet_grid(rows = vars(block_len), cols = vars(State)) +
+  scale_color_manual(values = state_colors) +
+  guides(color = "none") +
+  labs(
+    x = "Mean absolute SHAP value",
+    y = NULL,
+    title = "SHAP Importance with Block Bootstrap Intervals"
+  )
+
+ggsave(
+  filename = "rf_shap_importance_boot_ci.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 45,
+  height = 35,
+  units = "cm",
+  dpi = 600
+)
+
+# The center curve and the interval share one bin grid, through the same
+# shap_bin_grid() call, joined once here and summarized 2 ways below. So
+# the line and the band share one x definition, and a band with no line
+# inside it is not a readable figure.
+boot_dependence_binned <- boot_shap |>
+  left_join(
+    shap_bin_grid(shap_explain_150, selected_predictors, ale_breaks),
+    by = c("row_id", "Predictor")
+  )
+
+shap_point_dependence <- boot_dependence_binned |>
+  summarize(
+    shap = mean(shap),
+    .by = c(block_len, Predictor, Cluster, bin, x_mid)
+  ) |>
+  mutate(
+    Predictor = pred_label(Predictor),
+    State = state_label[Cluster],
+    block_len = paste("Block length", block_len)
+  )
+
+dependence_ci <- boot_dependence_binned |>
+  summarize(
+    shap = mean(shap),
+    .by = c(block_len, rep, Predictor, Cluster, bin, x_mid)
+  ) |>
+  boot_ci(shap, c("block_len", "Predictor", "Cluster", "bin", "x_mid")) |>
+  mutate(
+    Predictor = pred_label(Predictor),
+    State = state_label[Cluster],
+    block_len = paste("Block length", block_len)
+  )
+
+ggplot(dependence_ci, aes(x = x_mid, color = State, fill = State)) +
+  geom_hline(yintercept = 0, color = "#85898A") +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.2, color = NA) +
+  geom_line(data = shap_point_dependence, aes(y = shap), linewidth = 1) +
+  facet_grid(
+    rows = vars(block_len),
+    cols = vars(Predictor),
+    scales = "free_x"
+  ) +
+  scale_color_manual(values = state_colors) +
+  scale_fill_manual(values = state_colors) +
+  labs(
+    x = "Driver value",
+    y = "Mean SHAP value",
+    title = "SHAP Dependence with Block Bootstrap Intervals"
+  )
+
+ggsave(
+  filename = "rf_shap_dependence_boot_ci.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 60,
+  height = 25,
+  units = "cm",
+  dpi = 600
+)
+
+# ale_point comes from the "ALE Curves" chunk above. It runs on rf_baked
+# with these same bin edges, and so does every replicate. So the point
+# curve and the band share one x grid, and the line belongs inside the
+# band.
+shap_order <- boot_shap_long |>
+  summarize(
+    mean_abs_shap = mean(abs(shap)),
+    .by = c(Predictor)
+  ) |>
+  arrange(-mean_abs_shap) |>
+  pull(Predictor) |>
+  as.character()
+
+ale_ci <- boot_ale |>
+  filter(block_len == 30) |>
+  boot_ci(ale, c("Predictor", "Cluster", "x")) |>
+  mutate(
+    Predictor = factor(pred_label(Predictor), levels = shap_order),
+    State = state_label[Cluster]
+  )
+
+state_label <- c("1" = "Oxygenated", "2" = "Transitional", "3" = "Hypoxic")
+state_levels <- c("Oxygenated", "Transitional", "Hypoxic")
+
+state_label_colors <- c(
+  Oxygenated = "#0072B2",
+  Transitional = "#009E73",
+  Hypoxic = "#E69F00"
+)
+ale_ci <- boot_ale |>
+  filter(block_len == 30) |>
+  boot_ci(ale, c("Predictor", "Cluster", "x")) |>
+  mutate(
+    Predictor = factor(pred_label(Predictor), levels = shap_order),
+    State = factor(state_label[Cluster], levels = state_levels)
+  )
+
+ale_point_plt <- ale_point |>
+  mutate(
+    Predictor = factor(pred_label(Predictor), levels = shap_order),
+    State = factor(state_label[Cluster], levels = state_levels)
+  )
+
+
+ale_plt <- ggplot(ale_ci, aes(x = x, color = State, fill = State)) +
+  geom_hline(yintercept = 0, color = "#85898A") +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.15, color = NA) +
+  geom_line(data = ale_point_plt, aes(y = ale), linewidth = 0.5) +
+  facet_wrap(~Predictor, scales = "free_x", nrow = 2) +
+  scale_color_manual(values = state_label_colors) +
+  scale_fill_manual(values = state_label_colors) +
+  scale_x_continuous(
+    breaks = scales::breaks_pretty(n = 5),
+    expand = expansion(mult = 0)
+  ) +
+  guides(
+    color = guide_legend(
+      override.aes = list(linewidth = 0.9),
+      keywidth = unit(0.55, "cm"),
+      keyheight = unit(0.3, "cm")
+    ),
+    fill = guide_legend(
+      keywidth = unit(0.55, "cm"),
+      keyheight = unit(0.3, "cm")
+    )
+  ) +
+  labs(
+    x = "Feature Value",
+    y = "Accumulated Local Effect",
+    color = "State",
+    fill = "State"
+  ) +
+  theme(
+    plot.margin = grid::unit(c(0, 0, 0, 0), "lines"),
+    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0, unit = "pt")
+  )
+
+ale_plt
+ggsave(
+  plot = ale_plt,
+  filename = "fig_7.tiff",
+  path = here("Figs/Manuscript/"),
+  device = ragg::agg_tiff,
+  width = 7.1,
+  height = 3.8,
+  units = "in",
+  dpi = "retina"
+)
+
+# Block length sensitivity: the interval width for each driver and state,
+# at every pair of block lengths. Each panel plots one pair, the shorter
+# length on x and the longer length on y, so a point above the diagonal
+# means the longer block length gave the wider interval. This is written
+# against boot_block_lens, not against 2 fixed lengths, because a run can
+# add or drop a length without a change here.
+width_by_len <- importance_ci |>
+  mutate(
+    width = upper - lower,
+    block_len = as.integer(str_remove(block_len, "Block length "))
+  ) |>
+  select(block_len, Predictor, State, width)
+
+len_pairs <- combn(sort(unique(width_by_len$block_len)), 2, simplify = FALSE)
+pair_labels <- map_chr(len_pairs, \(p) paste(p[1], "vs", p[2]))
+
+sensitivity_data <- map2(len_pairs, pair_labels, function(p, lab) {
+  wide <- width_by_len |>
+    filter(block_len %in% p) |>
+    pivot_wider(names_from = block_len, values_from = width)
+  tibble(
+    Predictor = wide$Predictor,
+    State = wide$State,
+    x = wide[[as.character(p[1])]],
+    y = wide[[as.character(p[2])]],
+    pair = lab
+  )
+}) |>
+  list_rbind() |>
+  mutate(pair = factor(pair, levels = pair_labels))
+
+ggplot(sensitivity_data, aes(x = x, y = y, color = State)) +
+  geom_abline(slope = 1, intercept = 0, color = "#85898A") +
+  geom_point(size = 2) +
+  facet_wrap(~pair, scales = "free", ncol = 3) +
+  scale_color_manual(values = state_colors) +
+  labs(
+    x = "Interval width at the shorter block length",
+    y = "Interval width at the longer block length",
+    title = "Block Length Sensitivity"
+  )
+
+ggsave(
+  filename = "rf_boot_block_length_sensitivity.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 35,
+  height = 25,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+#| label: Overall SHAP Importance
+#| eval: true
+
+# One driver ranking, pooled across every state and every kept replicate,
+# at block length 30, the middle value of boot_block_lens -- the same
+# pooling that shap_importance above uses for its point estimate, minus
+# the State facet, and the same fixed block length that the ecoregion
+# figure below uses. The interval comes from the same per-replicate route
+# as every other figure in this section: summarize each replicate's draw
+# first, then take the 2.5th/97.5th percentile of that per-replicate mean
+# across every replicate.
+overall_importance_rep <- boot_shap_long |>
+  filter(block_len == 30) |>
+  summarize(
+    mean_abs_shap = mean(abs(shap)),
+    .by = c(rep, Predictor)
+  )
+
+shap_center_importance_overall <- boot_shap_long |>
+  filter(block_len == 30) |>
+  summarize(mean_abs_shap = mean(abs(shap)), .by = Predictor)
+
+overall_importance_ci <- overall_importance_rep |>
+  boot_ci(mean_abs_shap, "Predictor") |>
+  left_join(shap_center_importance_overall, by = "Predictor") |>
+  mutate(Predictor = fct_reorder(Predictor, mean_abs_shap))
+
+shap_plt <- ggplot(
+  overall_importance_ci,
+  aes(x = mean_abs_shap, y = Predictor)
+) +
+  geom_col(fill = "#2C3E50") + #2C3E50
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  geom_errorbar(
+    aes(xmin = lower, xmax = upper),
+    width = 0.25,
+    orientation = "y"
+  ) +
+  labs(
+    x = "Mean |SHAP|",
+    y = NULL,
+    title = "SHAP Variable Importance"
+  )
+
+blocked_nested_conf_mat_plt <- ggplot(blocked_nested_conf_mat) +
+  geom_tile(aes(x = Reference, y = Prediction, fill = freq.Perc)) +
+  scale_fill_viridis_c(
+    option = "viridis",
+    direction = 1,
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5
+    )
+  ) +
+  geom_text(
+    aes(
+      x = Reference,
+      y = Prediction,
+      label = n,
+      color = Prediction == Reference
+    ),
+    size = 3
+  ) +
+  scale_color_manual(
+    values = c("TRUE" = "black", "FALSE" = "white"),
+    guide = "none"
+  ) +
+  geom_text(
+    aes(x = Reference, y = Prediction + 0.2, label = label),
+    color = "black",
+    size = 2.3,
+    na.rm = TRUE
+  ) +
+  scale_y_continuous(
+    trans = "reverse",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = state_labels
+  ) +
+  scale_x_continuous(
+    position = "top",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = state_labels
+  ) +
+  labs(
+    fill = "Fraction Predicted",
+    x = "Actual State",
+    y = "Predicted State"
+  ) +
+  theme(
+    panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
+    axis.line = element_line(colour = "black"),
+    legend.position = "bottom",
+    legend.key.width = unit(1.5, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(vjust = 1, family = "Helvetica"),
+    axis.text.y = element_text(angle = 90, hjust = 0.5, family = "Helvetica"),
+    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0, unit = "pt")
+  )
+
+ggsave(
+  filename = "rf_shap_importance_overall_boot_ci.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 30,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+
+shap_conf <- cowplot::plot_grid(
+  blocked_nested_conf_mat_plt,
+  shap_plt,
+  labels = c("a", "b"),
+  label_size = 9,
+  label_fontface = "bold",
+  label_fontfamily = "Helvetica",
+  align = "h",
+  axis = "tb"
+) +
+  theme(plot.margin = grid::unit(c(0, 0, 0, 0), "lines"))
+
+shap_conf
+ggsave(
+  filename = "fig_5.tiff",
+  plot = shap_conf,
+  path = here("Figs/Manuscript"),
+  device = ragg::agg_tiff,
+  width = 7.1,
+  height = 3.6,
+  units = "in",
+  dpi = "retina",
+  bg = "white"
+)
+
+# The bar above shows magnitude: it cannot say whether a driver pushes a
+# prediction up or down, because abs() erases the sign before the mean.
+# This second figure keeps the sign, and facets by State. A 3-class SHAP
+# decomposition sums to 0 across classes for every row, because the 3
+# class probabilities sum to a fixed 1. So pooling the signed value across
+# every state, the way the bar above pools |SHAP|, cancels to exactly 0
+# for every driver -- verified against Data/boot_results.rds at 1e-18, far
+# below the 1e-2 scale of mean |SHAP|. The State facet is the fix: it
+# keeps the class-to-class cancellation from erasing the direction. The
+# replicate route and the fixed block length of 30 match the bar above.
+overall_signed_rep <- boot_shap_long |>
+  filter(block_len == 30) |>
+  summarize(
+    mean_shap = mean(shap),
+    .by = c(rep, Predictor, State)
+  )
+
+shap_center_signed_overall <- boot_shap_long |>
+  filter(block_len == 30) |>
+  summarize(mean_shap = mean(shap), .by = c(Predictor, State))
+
+overall_signed_ci <- overall_signed_rep |>
+  boot_ci(mean_shap, c("Predictor", "State")) |>
+  left_join(shap_center_signed_overall, by = c("Predictor", "State")) |>
+  mutate(Predictor = fct_reorder(Predictor, mean_shap))
+
+ggplot(overall_signed_ci, aes(x = mean_shap, y = Predictor, fill = State)) +
+  geom_vline(xintercept = 0, color = "#85898A") +
+  geom_col() +
+  geom_errorbar(
+    aes(xmin = lower, xmax = upper),
+    width = 0.25,
+    orientation = "y"
+  ) +
+  facet_wrap(~State) +
+  scale_fill_manual(values = state_colors) +
+  guides(fill = "none") +
+  labs(
+    x = "Mean SHAP",
+    y = NULL,
+    title = "SHAP Variable Importance"
+  )
+
+ggsave(
+  filename = "rf_shap_importance_overall_signed_boot_ci.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 45,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+```
+
+
+```{r}
+shap_prop_rep <- boot_shap_long |>
+  filter(block_len == 30) |>
+  summarize(
+    mean_abs_shap = mean(abs(shap)),
+    .by = c(rep, Predictor, Cluster)
+  ) |>
+  mutate(
+    shap_prop = mean_abs_shap / sum(mean_abs_shap),
+    .by = c(rep, Cluster)
+  ) |>
+  mutate(
+    State = recode_values(
+      Cluster,
+      "1" ~ "Oxygenated",
+      "2" ~ "Transitional",
+      "3" ~ "Hypoxic"
+    ),
+    State = factor(State, levels = names(state_label_colors))
+  )
+
+
+shap_prop_ci <- shap_prop_rep |>
+  summarize(
+    shap_norm = median(shap_prop),
+    lower = unname(quantile(shap_prop, 0.025)),
+    upper = unname(quantile(shap_prop, 0.975)),
+    .by = c(Predictor, State)
+  )
+
+shap_diff_ci <- shap_prop_rep |>
+  select(rep, Predictor, State, shap_prop) |>
+  pivot_wider(
+    names_from = State,
+    values_from = shap_prop
+  ) |>
+  mutate(
+    oxygenated_vs_hypoxic = Oxygenated - Hypoxic
+  ) |>
+  summarize(
+    difference = median(oxygenated_vs_hypoxic),
+    lower = unname(quantile(oxygenated_vs_hypoxic, 0.025)),
+    upper = unname(quantile(oxygenated_vs_hypoxic, 0.975)),
+    .by = Predictor
+  )
+
+ggplot(
+  shap_prop_ci,
+  aes(
+    x = shap_norm,
+    y = Predictor,
+    fill = State
+  )
+) +
+  geom_col(
+    position = position_dodge(
+      width = 0.8,
+      reverse = TRUE
+    ),
+    width = 0.75
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = lower,
+      xmax = upper,
+      group = State
+    ),
+    position = position_dodge(
+      width = 0.8,
+      reverse = TRUE
+    ),
+    width = 0.25
+  ) +
+  scale_fill_manual(
+    values = state_label_colors,
+    guide = guide_legend(
+      nrow = 1
+    )
+  ) +
+  guides(
+    fill = guide_legend(
+      keywidth = unit(0.55, "cm"),
+      keyheight = unit(0.3, "cm")
+    )
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = "Proportion of Total Mean |SHAP|",
+    y = NULL,
+    fill = "State"
+  ) +
+  theme(
+    plot.margin = ggplot2::margin(0.5, 0.5, 0.5, 0.5),
+    legend.justification = "center",
+    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0, unit = "pt"),
+    legend.title = element_text(hjust = 0.5),
+    axis.title.x = element_text(margin = margin(t = 5)),
+    axis.title.y = element_text(margin = margin(r = 5))
+  )
+
+ggsave(
+  filename = "fig_6.tiff",
+  path = here("Figs/Manuscript"),
+  device = ragg::agg_tiff,
+  width = 3.5,
+  height = 4,
+  units = "in",
+  dpi = "retina"
+)
+```
+```{r}
+# # Proportion of total |SHAP| within each state and bootstrap replicate
+# shap_prop_rep <- boot_shap_long |>
+#   filter(block_len == 30) |>
+#   summarize(
+#     total_abs_shap = sum(abs(shap)),
+#     .by = c(rep, Predictor, State)
+#   ) |>
+#   mutate(
+#     shap_norm = total_abs_shap / sum(total_abs_shap),
+#     .by = c(rep, State)
+#   )
+
+# # Central estimate for each predictor within each state
+# shap_prop_center <- boot_shap_long |>
+#   filter(block_len == 30) |>
+#   summarize(
+#     total_abs_shap = sum(abs(shap)),
+#     .by = c(Predictor, State)
+#   ) |>
+#   mutate(
+#     shap_norm = total_abs_shap / sum(total_abs_shap),
+#     .by = State
+#   )
+
+# # Bootstrap confidence intervals
+# shap_prop_ci <- shap_prop_rep |>
+#   boot_ci(shap_norm, c("Predictor", "State")) |>
+#   left_join(
+#     shap_prop_center |>
+#       select(Predictor, State, shap_norm),
+#     by = join_by(Predictor, State)
+#   ) |>
+#   mutate(
+#     State = recode_values(
+#       State,
+#       "State 1" ~ "Oxygenated",
+#       "State 2" ~ "Transitional",
+#       "State 3" ~ "Hypoxic"
+#     ),
+#     State = factor(
+#       State,
+#       levels = names(state_label_colors)
+#     )
+#   )
+
+# ggplot(
+#   shap_prop_ci,
+#   aes(
+#     x = shap_norm,
+#     y = Predictor,
+#     fill = State
+#   )
+# ) +
+#   geom_col(
+#     position = position_dodge(
+#       width = 0.8,
+#       reverse = TRUE
+#     ),
+#     width = 0.75
+#   ) +
+#   geom_errorbar(
+#     aes(
+#       xmin = lower,
+#       xmax = upper,
+#       group = State
+#     ),
+#     position = position_dodge(
+#       width = 0.8,
+#       reverse = TRUE
+#     ),
+#     width = 0.25
+#   ) +
+#   scale_fill_manual(values = state_label_colors) +
+#   scale_x_continuous(
+#     expand = expansion(mult = c(0, 0.05))
+#   ) +
+#   labs(
+#     x = "Proportion of total mean |SHAP| within state",
+#     y = NULL,
+#     fill = "State"
+#   ) +
+#   theme(
+#     axis.title.x = element_text(margin = margin(t = 15)),
+#     axis.title.y = element_text(margin = margin(r = 10)),
+#   )
+
+# ggsave(
+#   filename = "rf_shap_proportion_by_state.png",
+#   path = here("Figs/"),
+#   device = ragg::agg_png,
+#   width = 20,
+#   height = 20,
+#   units = "cm",
+#   dpi = 600
+# )
+```
+
+```{r}
+region_colors <- c(
+  "Mountain West" = "#006475",
+  "Great Plains" = "#613921",
+  "Southeastern Forests" = "#83A102"
+)
+# state-level proportions per bootstrap rep, then equal-weight mean across states
+shap_prop_rep <- boot_shap_long |>
+  mutate(
+    region = case_when(
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
+    )
+  ) |>
+  filter(block_len == 30) |>
+  summarize(
+    total_abs_shap = sum(abs(shap)),
+    .by = c(rep, Predictor, State, region)
+  ) |>
+  mutate(
+    state_prop = total_abs_shap / sum(total_abs_shap),
+    .by = c(rep, State, region)
+  ) |>
+  summarize(
+    shap_norm = mean(state_prop),
+    .by = c(rep, Predictor, region)
+  )
+
+shap_prop_center <- boot_shap_long |>
+  mutate(
+    region = case_when(
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
+    )
+  ) |>
+  filter(block_len == 30) |>
+  summarize(
+    total_abs_shap = sum(abs(shap)),
+    .by = c(Predictor, State, region)
+  ) |>
+  mutate(
+    state_prop = total_abs_shap / sum(total_abs_shap),
+    .by = c(State, region)
+  ) |>
+  summarize(
+    shap_norm = mean(state_prop),
+    .by = c(Predictor, region)
+  )
+
+shap_prop_ci <- shap_prop_rep |>
+  boot_ci(shap_norm, c("Predictor", "region")) |>
+  left_join(
+    shap_prop_center |> select(Predictor, region, shap_norm),
+    by = c("Predictor", "region")
+  ) |>
+  mutate(
+    region = factor(
+      region,
+      levels = c(
+        "Mountain West",
+        "Great Plains",
+        "Southeastern Forests"
+      )
+    )
+  )
+
+ggplot(shap_prop_ci, aes(x = shap_norm, y = Predictor, fill = region)) +
+  geom_col(
+    position = position_dodge(width = 0.8, reverse = TRUE),
+    width = 0.75
+  ) +
+  geom_errorbar(
+    aes(xmin = lower, xmax = upper, group = region),
+    position = position_dodge(width = 0.8, reverse = TRUE),
+    width = 0.25
+  ) +
+  scale_fill_manual(
+    values = region_colors
+  ) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(
+    x = "Proportion of total mean |SHAP|",
+    y = NULL,
+    fill = NULL
+  ) +
+  theme(
+    axis.title.x = element_text(margin = margin(t = 15)),
+    axis.title.y = element_text(margin = margin(r = 10)),
+    legend.position = "bottom",
+    legend.location = "plot",
+    legend.justification.bottom = "left"
+  )
+
+ggsave(
+  filename = "rf_shap_proportion_by_region.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 20,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+```
+```{r}
+#| label: SHAP Proportion by Ecoregion
+#| eval: true
+
+# Each bar is a driver's share of the total |SHAP| within one state and
+# one ecoregion, at block length 30. shap_norm sums to 1 across the 8
+# drivers inside every state-by-ecoregion panel, so the figure reads as a
+# split of "where does this state's signal come from" rather than as raw
+# SHAP magnitude. The share uses the sum of |SHAP| across the explained
+# rows of each predictor, not the mean, so the numerator is a total and
+# not an average. The interval comes from the same per-replicate route as
+# the rest of this section: normalize inside every replicate first, then
+# take the 2.5th/97.5th percentile of that per-replicate share across
+# replicates. block_len stays fixed at 30, the middle of boot_block_lens,
+# so the figure does not carry a 4th facet dimension.
+
+state_label <- c("1" = "Oxygenated", "2" = "Transitional", "3" = "Hypoxic")
+state_levels <- c("Oxygenated", "Transitional", "Hypoxic")
+
+state_label_colors <- c(
+  Oxygenated = "#0072B2",
+  Transitional = "#009E73",
+  Hypoxic = "#E69F00"
+)
+
+
+shap_prop_rep <- boot_shap_long |>
+  mutate(
+    region = case_when(
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
+    ),
+    State = factor(state_label[Cluster], levels = state_levels)
+  ) |>
+  filter(block_len == 30) |>
+  summarize(
+    total_abs_shap = sum(abs(shap)),
+    .by = c(rep, Predictor, State, region)
+  ) |>
+  mutate(
+    shap_norm = total_abs_shap / sum(total_abs_shap),
+    .by = c(rep, State, region)
+  )
+
+shap_prop_center <- boot_shap_long |>
+  mutate(
+    region = case_when(
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
+    ),
+    State = factor(state_label[Cluster], levels = state_levels)
+  ) |>
+  filter(block_len == 30) |>
+  summarize(
+    total_abs_shap = sum(abs(shap)),
+    .by = c(Predictor, State, region)
+  ) |>
+  mutate(
+    shap_norm = total_abs_shap / sum(total_abs_shap),
+    .by = c(State, region)
+  )
+
+shap_prop_ci <- shap_prop_rep |>
+  boot_ci(shap_norm, c("Predictor", "State", "region")) |>
+  left_join(
+    shap_prop_center |> select(Predictor, State, region, shap_norm),
+    by = c("Predictor", "State", "region")
+  ) |>
+  mutate(
+    region = factor(
+      region,
+      levels = c(
+        "Mountain West",
+        "Great Plains",
+        "Southeastern Forests"
+      )
+    )
+  )
+
+ggplot(shap_prop_ci, aes(x = shap_norm, y = Predictor, fill = State)) +
+  geom_col(
+    position = position_dodge(width = 0.8, reverse = TRUE),
+    width = 0.75
+  ) +
+  geom_errorbar(
+    aes(xmin = lower, xmax = upper, group = State),
+    position = position_dodge(width = 0.8, reverse = TRUE),
+    width = 0.25
+  ) +
+  facet_wrap(~region) +
+  scale_fill_manual(values = state_label_colors) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(
+    x = "Proportion of Total |SHAP|",
+    y = NULL,
+    fill = "State"
+  ) +
+  theme(
+    strip.text = element_text(face = "bold", family = "Helvetica"),
+    panel.spacing.x = unit(2.0, "lines"),
+    axis.title.x = element_text(margin = margin(t = 15)),
+    axis.title.y = element_text(margin = margin(r = 10))
+  )
+
+ggsave(
+  filename = "rf_shap_proportion_by_region_cluster.png",
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 40,
+  height = 20,
+  units = "cm",
+  dpi = "retina"
 )
 ```

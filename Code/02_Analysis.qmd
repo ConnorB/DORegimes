@@ -113,21 +113,21 @@ all_sheds <- gpSheds |>
 gpStreams <- st_read(
   "~/Dropbox/AIMS/GIS/Results/AIMS_GreatPlains.gpkg",
   layer = "Streams",
-  quiet = T
+  quiet = TRUE
 ) |>
   filter(watershed %in% c("KNZ", "SHN", "YMR")) |>
   st_transform(crs = 4326)
 seStreams <- st_read(
   "~/Dropbox/AIMS/GIS/Results/AIMS_SouthEast.gpkg",
   layer = "Streams",
-  quiet = T
+  quiet = TRUE
 ) |>
   mutate(length_m = units::drop_units(st_length(geom))) |>
   st_transform(4326)
 mwStreams <- st_read(
   "~/Dropbox/AIMS/GIS/Results/AIMS_MountainWest.gpkg",
   layer = "Streams",
-  quiet = T
+  quiet = TRUE
 ) |>
   st_transform(4326) |>
   filter(watershed != "DRC")
@@ -338,8 +338,8 @@ allDat <- gpDat |>
   select(-totalDO) |>
   group_by(Site) |>
   mutate(
-    excProb = calc_exceedance_prob(Q_1d, remove_zeros = T) * 100,
-    DOSat.exc = calc_exceedance_prob(avgDO.pctsat, remove_zeros = T)
+    excProb = calc_exceedance_prob(Q_1d, remove_zeros = TRUE) * 100,
+    DOSat.exc = calc_exceedance_prob(avgDO.pctsat, remove_zeros = TRUE)
   ) |>
   ungroup() |>
   mutate(excProb = case_when(is.na(excProb) ~ 0, T ~ excProb))
@@ -449,49 +449,26 @@ n_days <- dailyDat |>
     mean_perc_wet = mean(percent_network_wet, na.rm = TRUE),
     .groups = "drop"
   )
-site_koppen <- read_csv(here("Metadata/aims_koppen_geiger.csv")) |>
-  mutate(
-    kg_zone = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "SP",
-      Site %in% c("TAL", "WHR", "PRF") ~ "HF",
-      Site %in% c("GBJ", "JDR") ~ "SA"
-    )
-  ) |>
-  group_by(kg_zone) |>
-  mutate(
-    kg_name = paste0(toupper(kg_zone), "-", row_number())
-  ) |>
-  ungroup()
 
 site_meta <- site_meta |>
   mutate(
-    name = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ c("GP-1", "GP-2", "GP-3")[match(
-        Site,
-        c("KNZ", "SHN", "YMR")
-      )],
-      Site %in% c("TAL", "PRF", "WHR") ~ c("EF-1", "EF-2", "EF-3")[match(
-        Site,
-        c("TAL", "PRF", "WHR")
-      )],
-      Site %in% c("GBJ", "JDR") ~ c("ND-1", "ND-2")[match(
-        Site,
-        c("GBJ", "JDR")
-      )],
-      TRUE ~ NA_character_
+    Region = case_when(
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
+    ),
+    prefix = case_when(
+      Region == "Great Plains" ~ "GP",
+      Region == "Southeastern Forests" ~ "SF",
+      Region == "Mountain West" ~ "MW"
     )
   ) |>
-  left_join(
-    site_koppen |>
-      select(Site, kg_zone = kg_zone_name, kg_name),
-    by = "Site"
-  ) |>
   arrange(lon) |>
+  mutate(name = paste0(prefix, "-", row_number()), .by = "Region") |>
   mutate(
-    Site = fct_reorder(Site, lon),
-    name = fct_reorder(name, lon),
-    kg_name = fct_reorder(kg_name, lon)
-  )
+    name = ordered(name, levels = name[order(lon, Site)])
+  ) |>
+  select(-prefix)
 
 site_meta |>
   write_csv(here("Data/site_meta.csv"))
@@ -499,12 +476,7 @@ site_meta |>
 site_info <- site_meta |>
   left_join(n_days) |>
   mutate(
-    n_years = n_days_upstream / 365.25,
-    Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
-    )
+    n_years = n_days_upstream / 365.25
   )
 
 total <- site_info |>
@@ -527,7 +499,7 @@ site_info |>
   mutate(area_sqkm = case_when(Site == "GBJ" ~ 16.20, T ~ area_sqkm)) |>
   select(
     Region,
-    Watershed = kg_name,
+    Watershed = name,
     km2 = area_sqkm,
     n_days_upstream,
     n_sites,
@@ -559,7 +531,7 @@ site_info |>
   mutate(area_sqkm = case_when(Site == "GBJ" ~ 16.20, T ~ area_sqkm)) |>
   select(
     Region,
-    Watershed = kg_name,
+    Watershed = name,
     km2 = area_sqkm,
     n_days_upstream,
     n_sites,
@@ -591,7 +563,7 @@ site_info |>
 
 ```{r}
 dailyDat <- dailyDat |>
-  left_join(site_meta |> select(Site, name, kg_name))
+  left_join(site_meta |> select(Site, name))
 ```
 
 ## Get % Missingness for Sites
@@ -601,7 +573,7 @@ daily_tibble <- dailyDat |>
   as_tibble() |>
   select(
     any_of(c(
-      "kg_name",
+      "name",
       "Date",
       "water.temp",
       "avgDO.pctsat",
@@ -610,7 +582,7 @@ daily_tibble <- dailyDat |>
     ends_with("_1d")
   ) |>
   select(-c(PPT_1d, ET_1d)) |>
-  rename(Watershed = kg_name)
+  rename(Watershed = name)
 
 
 site_missingness <- daily_tibble |>
@@ -637,7 +609,7 @@ site_missingness
 
 ```{r}
 flow_prop <- dailyDat |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   filter(
     Date >= min(Date[!is.na(Q_1d)], na.rm = TRUE),
     Date <= max(Date[!is.na(Q_1d)], na.rm = TRUE)
@@ -650,11 +622,11 @@ flow_prop <- dailyDat |>
   )
 
 flow_prop |>
-  ggplot(aes(x = kg_name, y = prop_flowing, fill = kg_name)) +
+  ggplot(aes(x = name, y = prop_flowing, fill = name)) +
   geom_col(na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Proportion of Days with Flow by Site",
@@ -674,7 +646,7 @@ ggsave(
 )
 q50 <- dailyDat |>
   filter(Q_1d > 0) |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   filter(
     Date >= min(Date[!is.na(Q_1d)], na.rm = TRUE),
     Date <= max(Date[!is.na(Q_1d)], na.rm = TRUE)
@@ -687,11 +659,11 @@ q50 <- dailyDat |>
   )
 
 q50 |>
-  ggplot(aes(x = kg_name, y = days_below_50th, fill = kg_name)) +
+  ggplot(aes(x = name, y = days_below_50th, fill = name)) +
   geom_col(na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Number of Days with Below-Median Discharge",
@@ -712,31 +684,31 @@ ggsave(
 dailyDat |>
   mutate(
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     ),
     Region = factor(
       Region,
       levels = c(
+        "Mountain West",
         "Great Plains",
-        "Eastern Temperate Forests",
-        "North American Deserts"
+        "Southeastern Forests"
       )
     )
   ) |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   mutate(
     active_network_length_m = active_network_length_m /
-      max(active_network_length_m, na.rm = T) *
+      max(active_network_length_m, na.rm = TRUE) *
       100
   ) |>
   ungroup() |>
-  ggplot(aes(x = active_network_length_m, fill = kg_name)) +
+  ggplot(aes(x = active_network_length_m, fill = name)) +
   geom_density(alpha = 0.5, na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Distribution of Active Stream \nNetwork Extent by Region",
@@ -759,31 +731,31 @@ ggsave(
 dailyDat |>
   mutate(
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     ),
     Region = factor(
       Region,
       levels = c(
+        "Mountain West",
         "Great Plains",
-        "Eastern Temperate Forests",
-        "North American Deserts"
+        "Southeastern Forests"
       )
     )
   ) |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   mutate(
     active_upstream_length = active_upstream_length /
-      max(active_upstream_length, na.rm = T) *
+      max(active_upstream_length, na.rm = TRUE) *
       100
   ) |>
   ungroup() |>
-  ggplot(aes(x = active_upstream_length, fill = kg_name)) +
+  ggplot(aes(x = active_upstream_length, fill = name)) +
   geom_density(alpha = 0.5, na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Distribution of Active Upstream\nNetwork Extent by Region",
@@ -806,26 +778,26 @@ ggsave(
 dailyDat |>
   mutate(
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     ),
     Region = factor(
       Region,
       levels = c(
+        "Mountain West",
         "Great Plains",
-        "Eastern Temperate Forests",
-        "North American Deserts"
+        "Southeastern Forests"
       )
     )
   ) |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   ungroup() |>
-  ggplot(aes(x = percent_network_wet, fill = kg_name)) +
+  ggplot(aes(x = percent_network_wet, fill = name)) +
   geom_density(alpha = 0.5, na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Distribution of Percent Network Wet by Region",
@@ -848,26 +820,26 @@ ggsave(
 dailyDat |>
   mutate(
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     ),
     Region = factor(
       Region,
       levels = c(
+        "Mountain West",
         "Great Plains",
-        "Eastern Temperate Forests",
-        "North American Deserts"
+        "Southeastern Forests"
       )
     )
   ) |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   ungroup() |>
-  ggplot(aes(x = a_cent, fill = kg_name)) +
+  ggplot(aes(x = a_cent, fill = name)) +
   geom_density(alpha = 0.5, na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Distribution of Alpha Centrality by Region",
@@ -890,26 +862,26 @@ ggsave(
 dailyDat |>
   mutate(
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     ),
     Region = factor(
       Region,
       levels = c(
+        "Mountain West",
         "Great Plains",
-        "Eastern Temperate Forests",
-        "North American Deserts"
+        "Southeastern Forests"
       )
     )
   ) |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   ungroup() |>
-  ggplot(aes(x = a_cent_weighted, fill = kg_name)) +
+  ggplot(aes(x = a_cent_weighted, fill = name)) +
   geom_density(alpha = 0.5, na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Distribution of Weighted Alpha Centrality by Region",
@@ -932,14 +904,14 @@ ggsave(
 
 runoff50 <- dailyDat |>
   filter(Q_1d > 0) |>
-  select(Site, kg_name, Date, Q_1d, active_network_length_m) |>
+  select(Site, name, Date, Q_1d, active_network_length_m) |>
   left_join(
     site_info |>
       select(Site, area_sqkm, total_length_m) |>
       mutate(area_sqkm = case_when(Site == "GBJ" ~ 16.20, T ~ area_sqkm))
   ) |>
   mutate(runoff = Q_1d * 0.0864 / area_sqkm) |>
-  group_by(Site, kg_name) |>
+  group_by(Site, name) |>
   filter(
     Date >= min(Date[!is.na(runoff)], na.rm = TRUE),
     Date <= max(Date[!is.na(runoff)], na.rm = TRUE)
@@ -952,11 +924,11 @@ runoff50 <- dailyDat |>
   )
 
 runoff50 |>
-  ggplot(aes(x = kg_name, y = days_below_50th, fill = kg_name)) +
+  ggplot(aes(x = name, y = days_below_50th, fill = name)) +
   geom_col(na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Number of Days with Below-Median Runoff",
@@ -975,13 +947,13 @@ ggsave(
 )
 
 peakDry <- dailyDat |>
-  select(Site, kg_name, Date, percent_network_wet) |>
+  select(Site, name, Date, percent_network_wet) |>
   mutate(
     Year = year(Date),
     water_year = calcWaterYear(Date)
   ) |>
   filter(!is.na(percent_network_wet)) |>
-  group_by(Site, kg_name, Year) |>
+  group_by(Site, name, Year) |>
   summarise(
     peak_date = Date[which.max(percent_network_wet)],
 
@@ -1008,17 +980,16 @@ peakDry <- dailyDat |>
 vline_dat <- peakDry |>
   mutate(
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid",
-      TRUE ~ NA_character_
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     ),
     Region = factor(
       Region,
       levels = c(
+        "Mountain West",
         "Great Plains",
-        "Eastern Temperate Forests",
-        "North American Deserts"
+        "Southeastern Forests"
       )
     )
   ) |>
@@ -1032,23 +1003,23 @@ vline_dat <- peakDry |>
 dailyDat |>
   mutate(
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     ),
     Region = factor(
       Region,
       levels = c(
+        "Mountain West",
         "Great Plains",
-        "Eastern Temperate Forests",
-        "North American Deserts"
+        "Southeastern Forests"
       )
     )
   ) |>
-  group_by(Site, kg_name) |>
-  #mutate(active_network_length_m = active_network_length_m/max(active_network_length_m, na.rm = T)*100) |>
+  group_by(Site, name) |>
+  #mutate(active_network_length_m = active_network_length_m/max(active_network_length_m, na.rm = TRUE)*100) |>
   ungroup() |>
-  ggplot(aes(x = Date, y = percent_network_wet, color = kg_name)) +
+  ggplot(aes(x = Date, y = percent_network_wet, color = name)) +
   geom_line(alpha = 1, na.rm = TRUE) +
   # Add vertical lines
   geom_vline(
@@ -1061,15 +1032,16 @@ dailyDat |>
     labels = c("min_date" = "Minimum", "peak_date" = "Peak")
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
+  scale_y_continuous(limits = c(0, 100)) +
   labs(
     title = "Percent Wet Over Time",
     x = "Date",
     y = "Network Wet (%)"
   ) +
-  facet_wrap(~kg_name, scales = "free") +
+  facet_wrap(~name, scales = "free") +
   guides(
     color = guide_legend(title = NULL),
     linetype = guide_legend(title = NULL)
@@ -1089,15 +1061,15 @@ peak_to_dry <- peakDry |>
   summarise(
     mean_days_peak_to_min = mean(days_peak_to_min, na.rm = TRUE),
     n_years = n(),
-    .by = c(Site, kg_name)
+    .by = c(Site, name)
   )
 
 peak_to_dry |>
-  ggplot(aes(x = kg_name, y = mean_days_peak_to_min, fill = kg_name)) +
+  ggplot(aes(x = name, y = mean_days_peak_to_min, fill = name)) +
   geom_col(na.rm = TRUE) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     title = "Average Time from Peak Wetness to Dry-Down",
@@ -1122,14 +1094,14 @@ mw_q_plt <- dailyDat |>
   mutate(
     Year = lubridate::year(Date),
     Region = case_when(
-      Site %in% c("KNZ", "SHN", "YMR") ~ "Subhumid Prairie",
-      Site %in% c("TAL", "WHR", "PRF") ~ "Humid Subtropical Forests",
-      Site %in% c("GBJ", "JDR") ~ "Semi-Arid"
+      Site %in% c("KNZ", "SHN", "YMR") ~ "Great Plains",
+      Site %in% c("TAL", "WHR", "PRF") ~ "Southeastern Forests",
+      Site %in% c("GBJ", "JDR") ~ "Mountain West"
     )
   ) |>
   filter(Site %in% c("GBJ", "JDR")) |>
   group_by(Year) |>
-  filter(any(!is.na(Q_1d))) |>
+  filter(!all(is.na(Q_1d))) |>
   ungroup() |>
   ggplot(aes(x = Date, y = Q_1d)) +
   geom_line(
@@ -1187,7 +1159,7 @@ rm(mw_q_plt)
 #| warning: false
 #| message: false
 runoff <- dailyDat |>
-  select(Site, kg_name, name, Date, Q_1d) |>
+  select(Site, name, Date, Q_1d) |>
   left_join(
     site_info |>
       select(Site, area_sqkm, total_length_m) |>
@@ -1196,7 +1168,7 @@ runoff <- dailyDat |>
   group_by(Site, name) |>
   mutate(
     runoff_mm = (Q_1d * 86400) / (area_sqkm * 1e6) * 1000,
-    runoff_exc = calc_exceedance_prob(runoff_mm, remove_zeros = T)
+    runoff_exc = calc_exceedance_prob(runoff_mm, remove_zeros = TRUE)
   ) |>
   ungroup()
 # Runoff Exceedance Prob
@@ -1209,8 +1181,8 @@ runoff_expProb <- runoff |>
   ) +
   scale_x_continuous(labels = label_percent(accuracy = 1, scale = 100)) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     x = "Runoff Exceedance Probability",
@@ -1242,8 +1214,8 @@ runoff_plt <- runoff |>
     labels = label_number(big.mark = ",")
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     x = "",
@@ -1267,7 +1239,7 @@ ggsave(
 )
 # Discharge Exceedance Prob
 qExcProb <- dailyDat |>
-  ggplot(aes(x = excProb, y = Q_1d, color = kg_name)) +
+  ggplot(aes(x = excProb, y = Q_1d, color = name)) +
   geom_line(na.rm = TRUE, linewidth = 2) +
   scale_y_continuous(
     trans = "log10",
@@ -1275,8 +1247,8 @@ qExcProb <- dailyDat |>
   ) +
   scale_x_continuous(labels = label_percent(accuracy = 1, scale = 1)) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     x = "Discharge Exceedance Probability",
@@ -1292,7 +1264,7 @@ qExcProb
 
 # DO Exceedance Prob
 doExcProb <- dailyDat |>
-  ggplot(aes(x = DOSat.exc, y = avgDO.pctsat, color = kg_name)) +
+  ggplot(aes(x = DOSat.exc, y = avgDO.pctsat, color = name)) +
   geom_line(na.rm = TRUE, linewidth = 2) +
   geom_hline(
     yintercept = 50,
@@ -1301,8 +1273,8 @@ doExcProb <- dailyDat |>
     linewidth = 1.5
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   scale_x_continuous(labels = label_percent(accuracy = 1, scale = 100)) +
   scale_y_continuous(
@@ -1326,9 +1298,15 @@ ggsave(
 )
 
 
-excProb_plt <- (runoff_expProb + doExcProb) +
+excProb_plt <- ((runoff_expProb + labs(tag = "a")) +
+  (doExcProb +
+    labs(tag = "b"))) +
   plot_layout(guides = "collect") &
-  theme(legend.position = "bottom")
+  theme(
+    legend.position = "bottom",
+    plot.tag = element_text(face = "bold", size = 20, family = "Helvetica")
+  )
+
 ggsave(
   filename = "excProb.png",
   plot = excProb_plt,
@@ -1433,13 +1411,13 @@ do_eq_table |>
 
 ```{r}
 p <- dailyDat |>
-  mutate(name = factor(name, levels = levels(site_meta$kg_name))) |>
+  mutate(name = factor(name, levels = levels(site_meta$name))) |>
   ggplot(aes(
     x = Date,
     y = active_network_length_m / 1000,
     color = percent_network_wet
   )) +
-  geom_point(size = 3, alpha = 0.8) +
+  geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
   facet_wrap(~name, scales = "free_y", ncol = 2) +
   scale_x_date(labels = date_format("%b '%y")) +
   scale_color_viridis_c(
@@ -1465,7 +1443,7 @@ ggsave(
 )
 
 p <- dailyDat |>
-  mutate(name = factor(name, levels = levels(site_meta$kg_name))) |>
+  mutate(name = factor(name, levels = levels(site_meta$name))) |>
   group_by(Site) |>
   mutate(
     asdn = (active_network_length_m /
@@ -1476,8 +1454,8 @@ p <- dailyDat |>
   ggplot(aes(x = percent_network_wet, y = asdn)) +
   geom_point(aes(color = name), alpha = 0.7, size = 2.5, na.rm = TRUE) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   scale_x_continuous(labels = label_percent(accuracy = 1, scale = 1)) +
   scale_y_continuous(labels = label_percent(accuracy = 1, scale = 1)) +
@@ -1497,8 +1475,8 @@ ggsave(
 
 
 dailyDat |>
-  mutate(name = factor(name, levels = levels(site_meta$kg_name))) |>
-  group_by(Site) |>
+  mutate(name = factor(name, levels = levels(site_meta$name))) |>
+  group_by(name) |>
   mutate(
     asdn = (active_network_length_m /
       max(active_network_length_m, na.rm = TRUE)) *
@@ -1510,7 +1488,7 @@ dailyDat |>
     y = asdn,
     color = a_cent_weighted
   )) +
-  geom_point(size = 3, alpha = 0.8) +
+  geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
   facet_wrap(~name, scales = "free_y", ncol = 2) +
   scale_x_date(labels = date_format("%b '%y")) +
   scale_color_viridis_c(
@@ -1536,8 +1514,8 @@ ggsave(
 )
 
 dailyDat |>
-  mutate(name = factor(name, levels = levels(site_meta$kg_name))) |>
-  group_by(Site) |>
+  mutate(name = factor(name, levels = levels(site_meta$name))) |>
+  group_by(name) |>
   mutate(
     asdn = (active_network_length_m /
       max(active_network_length_m, na.rm = TRUE)) *
@@ -1549,7 +1527,7 @@ dailyDat |>
     y = a_cent_weighted,
     color = percent_network_wet,
   )) +
-  geom_point(size = 3, alpha = 0.8) +
+  geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
   facet_wrap(~name, scales = "free_y", ncol = 2) +
   scale_x_date(labels = date_format("%b '%y")) +
   scale_color_viridis_c(
@@ -1580,8 +1558,8 @@ ggsave(
 ```{r}
 var_labels <- c(
   DOpctsat.amp = "Amplitude",
-  DOSat.exc = "Exceedence Probability",
-  probHypSat = "Probability of Hypoxia",
+  DOSat.exc = "Exceedance\nProbability",
+  probHypSat = "Probability\nof Hypoxia",
   minDO.pctsat = "Min",
   # avgDO.pctsat = "Mean",
   maxDO.pctsat = "Max"
@@ -1590,7 +1568,7 @@ var_labels <- c(
 # Prepare PCA data
 pca_data <- dailyDat |>
   select(
-    kg_name,
+    name,
     Date,
     DOpctsat.amp,
     DOSat.exc,
@@ -1603,7 +1581,7 @@ pca_data <- dailyDat |>
 
 # Create and fit PCA recipe
 pca_recipe <- recipe(~., data = pca_data) |>
-  update_role(kg_name, Date, new_role = "Id") |>
+  update_role(name, Date, new_role = "Id") |>
   step_naomit(all_predictors()) |>
   step_normalize(all_predictors()) |>
   step_pca(all_predictors(), id = "PCA")
@@ -1732,13 +1710,13 @@ do_pca |>
 do_pca_plt <- pca_scores |>
   ggplot(aes(x = PC1, y = PC2)) +
   geom_point(
-    aes(fill = kg_name, shape = kg_name, color = kg_name),
+    aes(fill = name, shape = name, color = name),
     size = 3,
     alpha = 1,
     stroke = 0.3
   ) +
   stat_ellipse(
-    aes(color = kg_name),
+    aes(color = name),
     geom = "polygon",
     level = 0.95,
     alpha = 0.2,
@@ -1760,16 +1738,16 @@ do_pca_plt <- pca_scores |>
     direction = "both"
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   scale_shape_manual(
-    values = setNames(site_meta$shape, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$shape, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     x = pc1_label,
@@ -1786,8 +1764,8 @@ ggsave(
   plot = do_pca_plt,
   path = here("Figs/"),
   device = ragg::agg_png,
-  width = 20,
-  height = 20,
+  width = 25,
+  height = 25,
   units = "cm",
   dpi = 600
 )
@@ -1854,7 +1832,7 @@ library(cluster)
 # Prepare daily dissolved oxygen metrics
 do_metrics_daily <- dailyDat |>
   select(
-    kg_name,
+    name,
     Date,
     DOpctsat.amp,
     DOSat.exc,
@@ -1880,7 +1858,7 @@ metric_names <- c(
 )
 
 do_features <- do_metrics_daily |>
-  mutate(obs_id = paste(kg_name, Date, sep = "_")) |>
+  mutate(obs_id = paste(name, Date, sep = "_")) |>
   select(obs_id, all_of(metric_names))
 
 # Convert the metric columns to a numeric matrix and preserve the observation
@@ -2401,17 +2379,17 @@ acf_decay_lag <- function(x, threshold = 1 / exp(1), lag_max = 90) {
 }
 
 site_stride <- do_metrics_daily |>
-  group_by(kg_name) |>
+  group_by(name) |>
   summarise(across(all_of(metric_names), acf_decay_lag), .groups = "drop") |>
   rowwise() |>
   mutate(stride = max(c_across(all_of(metric_names)))) |>
   ungroup() |>
-  select(kg_name, stride)
+  select(name, stride)
 
 thinned <- do_metrics_daily |>
-  arrange(kg_name, Date) |>
-  left_join(site_stride, by = "kg_name") |>
-  group_by(kg_name) |>
+  arrange(name, Date) |>
+  left_join(site_stride, by = "name") |>
+  group_by(name) |>
   filter((row_number() - 1) %% first(stride) == 0) |>
   ungroup()
 
@@ -2457,11 +2435,11 @@ majority_rule <- 3
 
 run_pca_kmeans <- function(data, predictors, k) {
   pca_data <- data |>
-    select(kg_name, Date, all_of(predictors)) |>
+    select(name, Date, all_of(predictors)) |>
     mutate(probHypSat = case_when(is.nan(probHypSat) ~ 0, TRUE ~ probHypSat))
 
   pca_recipe <- recipe(~., data = pca_data) |>
-    update_role(kg_name, Date, new_role = "Id") |>
+    update_role(name, Date, new_role = "Id") |>
     step_naomit(all_predictors()) |>
     step_normalize(all_predictors()) |>
     step_pca(all_predictors(), id = "PCA")
@@ -2483,8 +2461,8 @@ run_pca_kmeans <- function(data, predictors, k) {
   scores |>
     mutate(Cluster = as_factor(km$cluster)) |>
     left_join(
-      data |> select(kg_name, Date, avgDO.pctsat),
-      by = c("kg_name", "Date")
+      data |> select(name, Date, avgDO.pctsat),
+      by = c("name", "Date")
     ) |>
     group_by(Cluster) |>
     mutate(cluster_mean_DO = mean(avgDO.pctsat, na.rm = TRUE)) |>
@@ -2509,10 +2487,10 @@ scores_with_mean <- run_pca_kmeans(dailyDat, vars_with_mean, majority_rule)
 
 # Compare cluster assignments row by row
 comparison <- scores_no_mean |>
-  select(kg_name, Date, Cluster_no_mean = Cluster) |>
+  select(name, Date, Cluster_no_mean = Cluster) |>
   inner_join(
-    scores_with_mean |> select(kg_name, Date, Cluster_with_mean = Cluster),
-    by = c("kg_name", "Date")
+    scores_with_mean |> select(name, Date, Cluster_with_mean = Cluster),
+    by = c("name", "Date")
   ) |>
   mutate(changed = Cluster_no_mean != Cluster_with_mean)
 
@@ -2529,7 +2507,7 @@ table(comparison$Cluster_no_mean, comparison$Cluster_with_mean)
 
 run_kmeans_raw <- function(data, predictors, k) {
   raw_data <- data |>
-    select(kg_name, Date, all_of(predictors)) |>
+    select(name, Date, all_of(predictors)) |>
     mutate(probHypSat = case_when(is.nan(probHypSat) ~ 0, TRUE ~ probHypSat)) |>
     drop_na()
 
@@ -2549,11 +2527,11 @@ run_kmeans_raw <- function(data, predictors, k) {
     )
 
   raw_data |>
-    select(kg_name, Date) |>
+    select(name, Date) |>
     mutate(Cluster = as_factor(km$cluster)) |>
     left_join(
-      data |> select(kg_name, Date, avgDO.pctsat),
-      by = c("kg_name", "Date")
+      data |> select(name, Date, avgDO.pctsat),
+      by = c("name", "Date")
     ) |>
     group_by(Cluster) |>
     mutate(cluster_mean_DO = mean(avgDO.pctsat, na.rm = TRUE)) |>
@@ -2574,18 +2552,18 @@ scores_raw_with_mean <- run_kmeans_raw(dailyDat, vars_with_mean, majority_rule)
 #| eval: false
 
 all_clusters <- scores_no_mean |>
-  select(kg_name, Date, PCA_no_mean = Cluster) |>
+  select(name, Date, PCA_no_mean = Cluster) |>
   inner_join(
-    scores_with_mean |> select(kg_name, Date, PCA_with_mean = Cluster),
-    by = c("kg_name", "Date")
+    scores_with_mean |> select(name, Date, PCA_with_mean = Cluster),
+    by = c("name", "Date")
   ) |>
   inner_join(
-    scores_raw |> select(kg_name, Date, Raw_no_mean = Cluster),
-    by = c("kg_name", "Date")
+    scores_raw |> select(name, Date, Raw_no_mean = Cluster),
+    by = c("name", "Date")
   ) |>
   inner_join(
-    scores_raw_with_mean |> select(kg_name, Date, Raw_with_mean = Cluster),
-    by = c("kg_name", "Date")
+    scores_raw_with_mean |> select(name, Date, Raw_with_mean = Cluster),
+    by = c("name", "Date")
   )
 
 # Pairwise agreement rates
@@ -2786,7 +2764,7 @@ ggsave(
 # Prepare daily dissolved oxygen metrics
 do_metrics_daily <- dailyDat |>
   select(
-    kg_name,
+    name,
     Date,
     avgDO.pctsat,
     DOpctsat.amp,
@@ -2811,7 +2789,7 @@ metric_names <- c(
 )
 
 do_features <- do_metrics_daily |>
-  mutate(obs_id = paste(kg_name, Date, sep = "_")) |>
+  mutate(obs_id = paste(name, Date, sep = "_")) |>
   select(obs_id, all_of(metric_names))
 
 # Convert the metric columns to a numeric matrix and preserve the observation
@@ -2957,7 +2935,7 @@ cluster_stability
 #Add cluster information back to the original dataset
 clustered_dat <- do_metrics_daily |>
   mutate(Cluster = as_factor(kmeans_result$cluster)) |>
-  mutate(kg_name = fct_relevel(kg_name, levels(site_meta$kg_name))) |>
+  mutate(name = fct_relevel(name, levels(site_meta$name))) |>
   group_by(Cluster) |>
   mutate(cluster_mean_DO = mean(avgDO.pctsat, na.rm = TRUE)) |>
   ungroup() |>
@@ -2983,7 +2961,7 @@ metrics <- c(
 
 plot_data <- clustered_dat |>
   filter(!is.na(Cluster)) |>
-  select(kg_name, Cluster, any_of(names(do_metrics))) |>
+  select(name, Cluster, any_of(names(do_metrics))) |>
   pivot_longer(
     cols = any_of(names(do_metrics)),
     names_to = "Metric",
@@ -3011,7 +2989,7 @@ ggplot(plot_data, aes(x = Cluster, y = Value, fill = Cluster)) +
 
 # Create faceted plot
 site_cluster_plt <- plot_data |>
-  ggplot(aes(x = kg_name, y = Value, fill = Cluster)) +
+  ggplot(aes(x = name, y = Value, fill = Cluster)) +
   geom_boxplot(outliers = FALSE) +
   scale_fill_manual(values = cluster_colors) +
   scale_color_manual(values = cluster_colors) +
@@ -3173,14 +3151,14 @@ kmeans_result <- pca_scores |>
     FUNcluster = "kmeans", # Use K-means clustering
     k = majority_rule, # Number of clusters
     nstart = 25, # Number of random starts for K-means
-    graph = F,
+    graph = FALSE,
     nboot = 500
   )
 pca_scores <- pca_scores |>
   mutate(Cluster = as_factor(kmeans_result$cluster)) |>
   left_join(
-    dailyDat |> select(kg_name, Date, avgDO.pctsat),
-    by = c("kg_name", "Date")
+    dailyDat |> select(name, Date, avgDO.pctsat),
+    by = c("name", "Date")
   ) |>
   group_by(Cluster) |>
   mutate(cluster_mean_DO = mean(avgDO.pctsat, na.rm = TRUE)) |>
@@ -3191,10 +3169,10 @@ pca_scores <- pca_scores |>
 #Add cluster information back to the original dataset
 clustered_dat <- dailyDat |>
   left_join(
-    pca_scores |> select(kg_name, Date, Cluster),
-    by = c("kg_name", "Date")
+    pca_scores |> select(name, Date, Cluster),
+    by = c("name", "Date")
   ) |>
-  mutate(kg_name = fct_relevel(kg_name, levels(site_meta$kg_name))) |>
+  mutate(name = fct_relevel(name, levels(site_meta$name))) |>
   write_csv(here("Data/rf_data.csv"))
 ```
 
@@ -3220,7 +3198,7 @@ print(cluster_summary)
 
 kmeans_plt <- ggplot(pca_scores, aes(x = PC1, y = PC2)) +
   geom_point(
-    aes(fill = Cluster, shape = kg_name, color = Cluster),
+    aes(fill = Cluster, shape = name, color = Cluster),
     size = 3,
     alpha = 0.6,
     stroke = 0.3
@@ -3253,8 +3231,8 @@ kmeans_plt <- ggplot(pca_scores, aes(x = PC1, y = PC2)) +
   scale_fill_manual(values = cluster_colors) +
   #scale_shape(solid = FALSE) +
   scale_shape_manual(
-    values = setNames(site_meta$shape, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$shape, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     x = pc1_label,
@@ -3316,6 +3294,26 @@ kmeans_plt_labeled <- kmeans_plt +
 # )
 ```
 
+```{r}
+#| label: Set Theme
+theme_set(
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+    theme(
+      text = element_text(size = 7),
+      axis.title = element_text(size = 9, face = "bold"),
+      axis.text = element_text(size = 7),
+      legend.title = element_text(size = 7),
+      legend.text = element_text(size = 6.5),
+      plot.title = element_text(size = 9, face = "bold", hjust = 0.5),
+      plot.tag = element_text(size = 9, face = "bold"),
+      legend.position = "bottom",
+      strip.background = element_blank()
+    )
+)
+update_geom_defaults("text", list(family = "Helvetica"))
+update_theme(geom = element_geom(family = "Helvetica"))
+update_geom_defaults("text_repel", list(family = "Helvetica"))
+```
 
 ```{r}
 # Descriptive names for k-means clusters
@@ -3342,19 +3340,19 @@ state_colors <- setNames(
 loadings <- loadings |>
   dplyr::mutate(
     len = sqrt(PC1^2 + PC2^2),
-    lab_x = PC1 + 1 * PC1 / len,
-    lab_y = PC2 + 1 * PC2 / len
+    lab_x = PC1 + 4 * PC1 / len,
+    lab_y = PC2 + 4 * PC2 / len
   )
 
 kmeans_plt <- ggplot(pca_scores, aes(x = PC1, y = PC2)) +
   geom_point(
     aes(
       fill = DO_state,
-      shape = kg_name,
+      shape = name,
       color = DO_state
     ),
-    size = 3,
-    alpha = 0.6,
+    size = 1,
+    alpha = 0.5,
     stroke = 0.3
   ) +
   stat_ellipse(
@@ -3379,36 +3377,63 @@ kmeans_plt <- ggplot(pca_scores, aes(x = PC1, y = PC2)) +
     color = "black"
   ) +
   geom_text_repel(
-    data = loadings,
+    data = loadings |>
+      dplyr::filter(
+        !stringr::str_detect(var_label, "Exceedance")
+      ),
     aes(
       x = PC1,
       y = PC2,
       label = var_label
     ),
     inherit.aes = FALSE,
-    size = 5,
+    size = 2.5,
     direction = "both",
-    seed = 42
+    seed = 42,
+    min.segment.length = 1
+  ) +
+  geom_text(
+    data = loadings |>
+      dplyr::filter(
+        stringr::str_detect(var_label, "Exceedance")
+      ),
+    aes(
+      x = PC1 * 1.08,
+      y = PC2 * 1.08,
+      label = var_label
+    ),
+    inherit.aes = FALSE,
+    size = 2.5,
+    lineheight = 0.9,
+    hjust = 1,
+    vjust = -0.25,
+    family = "Helvetica"
   ) +
   expand_limits(x = c(-5.5, 3.5)) +
   scale_color_manual(values = state_colors) +
   scale_fill_manual(values = state_colors) +
   scale_shape_manual(
-    values = setNames(site_meta$shape, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$shape, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(
     x = pc1_label,
     y = pc2_label,
     shape = "Watershed",
-    color = "DO State",
-    fill = "DO State"
+    color = "State",
+    fill = "State"
+  ) +
+  guides(
+    shape = guide_legend(order = 1),
+    color = guide_legend(order = 2),
+    fill = guide_legend(order = 2)
   ) +
   theme(
     legend.box = "vertical"
   )
 
 kmeans_plt
+
 
 state_labels <- tibble::tibble(
   PC1 = c(1.6, -4.0, -1.6),
@@ -3428,6 +3453,38 @@ box_fills <- c(
 )
 
 
+# Keep the existing 9–11 pt theme, but tighten the legends
+kmeans_plt <- kmeans_plt +
+  guides(
+    shape = guide_legend(
+      order = 1,
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(size = 2.5, alpha = 1)
+    ),
+    color = "none",
+    fill = guide_legend(
+      order = 2,
+      nrow = 1,
+      override.aes = list(
+        shape = 21,
+        colour = unname(state_colors),
+        size = 2.5,
+        alpha = 1
+      )
+    )
+  ) +
+  theme(
+    legend.box = "vertical",
+    legend.box.just = "center",
+    legend.spacing.y = unit(0.1, "cm"),
+    legend.key.height = unit(0.4, "cm"),
+    legend.key.width = unit(0.65, "cm"),
+    # legend.margin = ggplot2::margin(2, 2, 2, 2),
+    plot.margin = grid::unit(c(0.5, 0.5, 0.5, 0.5), "lines"),
+    legend.margin = ggplot2::margin(t = -2, r = 0, b = 0, l = 0, unit = "pt")
+  )
+
 kmeans_plt_labeled <- kmeans_plt
 
 for (state in names(state_colors)) {
@@ -3443,28 +3500,390 @@ for (state in names(state_colors)) {
         label = label
       ),
       inherit.aes = FALSE,
-      #  width = unit(4.1, "cm"),
+      size = 2, # approximately 8.5 pt
+      width = unit(2.3, "cm"), # prevents long, oversized boxes
+      lineheight = 0.95,
       halign = 0.5,
-      box.r = unit(0.5, "lines"),
-      box.colour = box_fills[state],
-      fill = box_fills[state],
+      box.padding = unit(1, "pt"),
+      #box.r = unit(0.4, "lines"),
+      box.colour = box_fills[[state]],
+      fill = box_fills[[state]],
       family = "Helvetica"
     )
 }
 
-# kmeans_plt_labeled
-
-# Save the plot
 ggsave(
-  filename = "kmeansPCA_labeled.png",
+  filename = "fig_2.tiff",
   plot = kmeans_plt_labeled,
-  path = here("Figs/"),
-  device = ragg::agg_png,
-  width = 20,
-  height = 20,
-  units = "cm",
-  dpi = 600
+  path = here("Figs/Manuscript"),
+  device = ragg::agg_tiff,
+  width = 3.5,
+  height = 3.5,
+  units = "in",
+  dpi = "retina",
+  bg = "white"
 )
+```
+
+### Test Clusters
+
+```{r}
+kmeans_result$silinfo$avg.width
+kmeans_result$silinfo$clus.avg.widths
+
+factoextra::fviz_silhouette(kmeans_result)
+```
+
+```{r}
+# Verify that the join did not duplicate PCA observations
+dailyDat |>
+  count(name, Date) |>
+  filter(n > 1)
+
+cluster_input <- pca_scores |>
+  select(name, Date, PC1, PC2) |>
+  filter(if_all(c(PC1, PC2), is.finite))
+
+x <- cluster_input |>
+  select(PC1, PC2) |>
+  as.matrix()
+
+nrow(x)
+# Hopkins statistic
+set.seed(42)
+
+hopkins_results <- tibble(
+  iteration = 1:100,
+  H = replicate(
+    100,
+    hopkins::hopkins(x)
+  )
+)
+
+hopkins_results |>
+  summarise(
+    median_H = median(H),
+    lower = quantile(H, 0.025),
+    upper = quantile(H, 0.975),
+    min_H = min(H),
+    max_H = max(H)
+  )
+
+
+# Silhouette
+d <- dist(x)
+
+silhouette_by_k <- map_dfr(2:8, function(k) {
+  set.seed(1000 + k)
+
+  km <- kmeans(
+    x,
+    centers = k,
+    nstart = 50,
+    iter.max = 100
+  )
+
+  sil <- cluster::silhouette(km$cluster, d)
+
+  tibble(
+    k = k,
+    mean_silhouette = mean(sil[, "sil_width"]),
+    median_silhouette = median(sil[, "sil_width"]),
+    percent_negative = 100 * mean(sil[, "sil_width"] < 0)
+  )
+})
+
+silhouette_by_k
+
+ggplot(
+  silhouette_by_k,
+  aes(k, mean_silhouette)
+) +
+  geom_line() +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = 2:8) +
+  labs(
+    x = "Number of clusters",
+    y = "Mean silhouette width"
+  )
+
+# Gap
+set.seed(42)
+
+gap_result <- cluster::clusGap(
+  x,
+  FUNcluster = function(x, k) {
+    kmeans(
+      x,
+      centers = k,
+      nstart = 50,
+      iter.max = 100
+    )
+  },
+  K.max = 8,
+  B = 500
+)
+
+gap_result
+
+gap_k <- cluster::maxSE(
+  gap_result$Tab[, "gap"],
+  gap_result$Tab[, "SE.sim"],
+  method = "firstSEmax"
+)
+
+gap_k
+
+factoextra::fviz_gap_stat(gap_result)
+```
+```{r}
+# Verify that the join did not duplicate PCA observations
+dailyDat |>
+  count(name, Date) |>
+  filter(n > 1)
+
+cluster_input <- pca_scores |>
+  select(name, Date, PC1, PC2) |>
+  filter(if_all(c(PC1, PC2), is.finite))
+
+# Account for watershed and temporal dependence
+weekly_input <- cluster_input |>
+  mutate(
+    week = Date - as.integer(format(Date, "%u")) + 1
+  ) |>
+  summarise(
+    across(
+      c(PC1, PC2),
+      \(x) median(x, na.rm = TRUE)
+    ),
+    .by = c(name, week)
+  )
+
+x_weekly <- weekly_input |>
+  select(PC1, PC2) |>
+  as.matrix()
+
+nrow(x_weekly)
+# Hopkins statistic
+set.seed(42)
+
+hopkins_results <- tibble(
+  iteration = 1:100,
+  H = replicate(
+    100,
+    hopkins::hopkins(x_weekly)
+  )
+)
+
+hopkins_results |>
+  summarise(
+    median_H = median(H),
+    lower = quantile(H, 0.025),
+    upper = quantile(H, 0.975),
+    min_H = min(H),
+    max_H = max(H)
+  )
+
+
+# Silhouette
+d <- dist(x_weekly)
+
+silhouette_by_k <- map_dfr(2:8, function(k) {
+  set.seed(1000 + k)
+
+  km <- kmeans(
+    x_weekly,
+    centers = k,
+    nstart = 50,
+    iter.max = 100
+  )
+
+  sil <- cluster::silhouette(km$cluster, d)
+
+  tibble(
+    k = k,
+    mean_silhouette = mean(sil[, "sil_width"]),
+    median_silhouette = median(sil[, "sil_width"]),
+    percent_negative = 100 * mean(sil[, "sil_width"] < 0)
+  )
+})
+
+silhouette_by_k
+
+ggplot(
+  silhouette_by_k,
+  aes(k, mean_silhouette)
+) +
+  geom_line() +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = 2:8) +
+  labs(
+    x = "Number of clusters",
+    y = "Mean silhouette width"
+  )
+
+# Gap
+set.seed(42)
+
+gap_result <- cluster::clusGap(
+  x_weekly,
+  FUNcluster = function(x, k) {
+    kmeans(
+      x,
+      centers = k,
+      nstart = 50,
+      iter.max = 100
+    )
+  },
+  K.max = 8,
+  B = 500
+)
+
+gap_result
+
+gap_k <- cluster::maxSE(
+  gap_result$Tab[, "gap"],
+  gap_result$Tab[, "SE.sim"],
+  method = "firstSEmax"
+)
+
+gap_k
+
+factoextra::fviz_gap_stat(gap_result)
+```
+
+```{r}
+# Verify that the join did not duplicate PCA observations
+dailyDat |>
+  count(name, Date) |>
+  filter(n > 1)
+
+cluster_input <- pca_scores |>
+  select(name, Date, PC1, PC2) |>
+  filter(if_all(c(PC1, PC2), is.finite))
+
+# Account for watershed and temporal dependence
+monthly_input <- cluster_input |>
+  mutate(
+    month = as.Date(format(Date, "%Y-%m-01"))
+  ) |>
+  summarise(
+    across(
+      c(PC1, PC2),
+      \(x) median(x, na.rm = TRUE)
+    ),
+    .by = c(name, month)
+  )
+
+x_monthly <- monthly_input |>
+  select(PC1, PC2) |>
+  as.matrix()
+
+nrow(x_monthly)
+# Hopkins statistic
+set.seed(42)
+
+hopkins_results <- tibble(
+  iteration = 1:100,
+  H = replicate(
+    100,
+    hopkins::hopkins(x_monthly)
+  )
+)
+
+hopkins_results |>
+  summarise(
+    median_H = median(H),
+    lower = quantile(H, 0.025),
+    upper = quantile(H, 0.975),
+    min_H = min(H),
+    max_H = max(H)
+  )
+
+
+# Silhouette
+d <- dist(x_monthly)
+
+silhouette_by_k <- map_dfr(2:8, function(k) {
+  set.seed(1000 + k)
+
+  km <- kmeans(
+    x_monthly,
+    centers = k,
+    nstart = 50,
+    iter.max = 100
+  )
+
+  sil <- cluster::silhouette(km$cluster, d)
+
+  tibble(
+    k = k,
+    mean_silhouette = mean(sil[, "sil_width"]),
+    median_silhouette = median(sil[, "sil_width"]),
+    percent_negative = 100 * mean(sil[, "sil_width"] < 0)
+  )
+})
+
+silhouette_by_k
+
+ggplot(
+  silhouette_by_k,
+  aes(k, mean_silhouette)
+) +
+  geom_line() +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = 2:8) +
+  labs(
+    x = "Number of clusters",
+    y = "Mean silhouette width"
+  )
+
+# Gap
+set.seed(42)
+
+gap_result <- cluster::clusGap(
+  x_monthly,
+  FUNcluster = function(x, k) {
+    kmeans(
+      x,
+      centers = k,
+      nstart = 50,
+      iter.max = 100
+    )
+  },
+  K.max = 8,
+  B = 500
+)
+
+gap_result
+
+gap_k <- cluster::maxSE(
+  gap_result$Tab[, "gap"],
+  gap_result$Tab[, "SE.sim"],
+  method = "firstSEmax"
+)
+
+gap_k
+
+factoextra::fviz_gap_stat(gap_result)
+```
+
+```{r}
+ecs <- clustered_dat |>
+  filter(Site %in% c("KNZ", "SHN", "YMR")) |>
+  select(site = Site, date = Date, avgDO.pctsat, state = Cluster) |>
+  drop_na(avgDO.pctsat) |>
+  mutate(
+    state_label = case_when(
+      state == 1 ~ "Oxygenated",
+      state == 2 ~ "Transitional",
+      state == 3 ~ "Hypoxic"
+    )
+  ) |>
+  group_by(site) |>
+  complete(date = seq.Date(min(date), max(date), by = "day")) |>
+  ungroup() |>
+  write_csv(here("Data/site_state_ecs.csv"))
 ```
 
 ```{r}
@@ -3488,7 +3907,7 @@ metrics <- c(
 
 plot_data <- clustered_dat |>
   filter(!is.na(Cluster)) |>
-  select(kg_name, Cluster, all_of(names(do_metrics))) |>
+  select(name, Cluster, all_of(names(do_metrics))) |>
   pivot_longer(
     cols = all_of(names(do_metrics)),
     names_to = "Metric",
@@ -3516,7 +3935,7 @@ ggplot(plot_data, aes(x = Cluster, y = Value, fill = Cluster)) +
 
 # Create faceted plot
 site_cluster_plt <- plot_data |>
-  ggplot(aes(x = kg_name, y = Value, fill = Cluster)) +
+  ggplot(aes(x = name, y = Value, fill = Cluster)) +
   geom_boxplot(outliers = FALSE) +
   scale_fill_manual(values = cluster_colors) +
   scale_color_manual(values = cluster_colors) +
@@ -3563,7 +3982,7 @@ mrpp_result <- mrpp(
 # Group by Site instead of clusters
 site_mrpp <- mrpp(
   dat = mrpp_data,
-  grouping = pca_scores$kg_name,
+  grouping = pca_scores$name,
   permutations = 1000,
   distance = "euclidean",
   parallel = cl
@@ -3632,7 +4051,7 @@ doDates <- clustered_dat |>
   # filter(Site %in% c("KNZ", "SHN", "YMR")) |>
   mutate(Year = year(Date)) |>
   filter(!is.na(avgDO.pctsat)) |>
-  group_by(kg_name, Year) |>
+  group_by(name, Year) |>
   summarise(
     first_date = min(Date),
     last_date = max(Date),
@@ -3647,17 +4066,17 @@ doDates <- clustered_dat |>
   ) |>
   mutate(
     WinterStart = case_when(
-      kg_name == "SP-3" & Year == "2021" ~ as_date("2021-12-20"),
+      name == "SP-3" & Year == "2021" ~ as_date("2021-12-20"),
       T ~ WinterStart
     ),
     WinterStart_preY = case_when(
-      kg_name == "SP-3" & Year == "2022" ~ as_date("2021-12-20"),
+      name == "SP-3" & Year == "2022" ~ as_date("2021-12-20"),
       T ~ WinterStart_preY
     )
   ) |>
   mutate(
     WinterStart_preY = case_when(
-      kg_name == "SP-2" & Year == "2023" ~ NA,
+      name == "SP-2" & Year == "2023" ~ NA,
       T ~ WinterStart_preY
     )
   )
@@ -3665,7 +4084,7 @@ doDates <- clustered_dat |>
 
 # Create separate data frame for the SHN pre-first-date grey box
 preFirstDate_SHN <- doDates |>
-  filter(kg_name == "SP-2") |>
+  filter(name == "SP-2") |>
   mutate(
     xmin = as.Date("2021-06-01"), # or your actual xlim min
     xmax = first_date,
@@ -3680,7 +4099,7 @@ clustered_dat |>
   drop_na(Cluster) |>
   ggplot(aes(x = Date, y = avgDO.pctsat, color = Cluster)) +
   geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
   scale_color_manual(values = cluster_colors, name = "Cluster") +
   # geom_rect(data = doDates,
   #           aes(xmin = WinterStart_preY, xmax = first_date, ymin = -Inf, ymax = Inf),
@@ -3720,7 +4139,7 @@ doDates <- doDates |>
 
 clustered_dat |>
   filter(year(Date) == 2024) |>
-  filter(!(kg_name == "HF-4" & Date == as_date("2024-01-01"))) |>
+  filter(!(name == "HF-4" & Date == as_date("2024-01-01"))) |>
   ggplot(aes(x = Date)) +
   geom_point(
     aes(y = avgDO.pctsat, color = Cluster),
@@ -3728,7 +4147,7 @@ clustered_dat |>
     alpha = 0.8,
     na.rm = TRUE
   ) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
   geom_rect(
     data = doDates,
     aes(xmin = WinterStart_preY, xmax = first_date, ymin = -Inf, ymax = Inf),
@@ -3766,7 +4185,7 @@ ggsave(
 )
 
 clustered_dat |>
-  filter(!(kg_name == "HF-4" & Date == as_date("2024-01-01"))) |>
+  filter(!(name == "HF-4" & Date == as_date("2024-01-01"))) |>
   filter(year(Date) == 2024) |>
   ggplot(aes(x = Date)) +
   geom_point(
@@ -3781,7 +4200,7 @@ clustered_dat |>
     linewidth = 1,
     na.rm = TRUE
   ) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1, drop = FALSE) +
+  facet_wrap(~name, scales = "free_y", ncol = 1, drop = FALSE) +
   geom_rect(
     data = doDates,
     aes(xmin = WinterStart_preY, xmax = first_date, ymin = -Inf, ymax = Inf),
@@ -3825,7 +4244,33 @@ ggsave(
 
 ## Cluster Time Series for Selected Year
 
+
 ```{r}
+#| label: Set Theme
+
+theme_set(
+  theme_bw(base_size = 7, base_family = "Helvetica") +
+    theme(
+      text = element_text(size = 7),
+      axis.title = element_text(size = 9, face = "bold"),
+      axis.text = element_text(size = 7),
+      legend.title = element_text(size = 7),
+      legend.text = element_text(size = 6.5),
+      plot.title = element_text(size = 9, face = "bold", hjust = 0.5),
+      plot.tag = element_text(size = 9, face = "bold"),
+      strip.text = element_text(size = 7, face = "bold"),
+      legend.position = "bottom",
+      strip.background = element_blank()
+    )
+)
+update_geom_defaults("text", list(family = "Helvetica"))
+update_theme(geom = element_geom(family = "Helvetica"))
+update_geom_defaults("text_repel", list(family = "Helvetica"))
+```
+
+```{r}
+#| label: ASDN Timeseries
+
 clustered_dat |>
   filter(!(Site == "TAL" & Date == as_date("2024-01-01"))) |>
   filter(
@@ -3835,10 +4280,10 @@ clustered_dat |>
   ) |>
   mutate(
     Year = year(Date),
-    SiteLabel = paste(kg_name, Year),
+    SiteLabel = paste(name, Year),
     fakeDate = as.Date(paste0("2000-", month(Date), "-", day(Date)))
   ) |>
-  arrange(kg_name, Year) |>
+  arrange(name, Year) |>
   mutate(SiteLabel = factor(SiteLabel, levels = unique(SiteLabel))) |>
   ggplot(aes(x = fakeDate)) +
   geom_point(
@@ -3856,7 +4301,7 @@ clustered_dat |>
   facet_wrap(~SiteLabel, scales = "fixed", ncol = 2, drop = FALSE) +
   scale_color_manual(
     values = cluster_colors,
-    name = "",
+    name = "State",
     labels = c("Oxygenated", "Transitional", "Hypoxic"),
     na.translate = FALSE
   ) +
@@ -3901,11 +4346,11 @@ year_map <- c(
   "GP-1" = 2024,
   "GP-2" = 2023,
   "GP-3" = 2024,
-  "EF-1" = 2024,
-  "EF-2" = 2023,
-  "EF-3" = 2023,
-  "ND-2" = 2023,
-  "ND-1" = 2022
+  "SF-1" = 2023,
+  "SF-2" = 2023,
+  "SF-3" = 2024,
+  "MW-2" = 2022,
+  "MW-1" = 2023
 )
 # year_map <- c(
 #   "SP-1" = 2024,
@@ -3921,37 +4366,37 @@ clustered_dat |>
   group_by(name) |>
   mutate(
     active_network_length_m = active_network_length_m /
-      max(active_network_length_m, na.rm = T) *
+      max(active_network_length_m, na.rm = TRUE) *
       100
   ) |>
   ungroup() |>
-  filter(!(name == "TAL" & Date == as_date("2024-01-01"))) |>
+  filter(!(Site == "TAL" & Date == as_date("2024-01-01"))) |>
   mutate(target_year = year_map[as.character(name)]) |>
   filter(year(Date) == target_year) |>
   mutate(
     Date = update(Date, year = 2000),
-    kg_label = paste0(kg_name, " (", target_year, ")")
+    kg_label = paste0(name, " (", target_year, ")")
   ) |>
-  arrange(kg_name) |>
+  arrange(name) |>
   mutate(kg_label = factor(kg_label, levels = unique(kg_label))) |>
   ggplot(aes(x = Date)) +
   see::geom_point2(
     aes(y = avgDO.pctsat, color = Cluster),
-    size = 4,
+    size = 1.5,
     alpha = 0.7,
     na.rm = TRUE
   ) +
   geom_line(
     aes(y = active_network_length_m),
     color = "black",
-    linewidth = 1,
+    linewidth = 0.5,
     alpha = 0.7,
     na.rm = TRUE
   ) +
   facet_wrap(~kg_label, scales = "fixed", ncol = 2, drop = FALSE) +
   scale_color_manual(
     values = cluster_colors,
-    name = "",
+    name = "State",
     labels = c("Oxygenated", "Transitional", "Hypoxic"),
     na.translate = FALSE
   ) +
@@ -3967,21 +4412,44 @@ clustered_dat |>
     sec.axis = sec_axis(~., name = "ASDN (%)")
   ) +
   labs(x = "") +
-  guides(color = guide_legend(override.aes = list(size = 4))) +
+  guides(
+    color = guide_legend(
+      override.aes = list(size = 2, alpha = 1),
+      keywidth = unit(0.3, "cm"),
+      keyheight = unit(0.3, "cm")
+    )
+  ) +
   theme(
     strip.text = element_text(face = "bold"),
-    axis.text.x = element_text(angle = 45, hjust = 1)
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.text = element_text(
+      margin = ggplot2::margin(l = 1, unit = "pt")
+    ),
+    legend.box.spacing = unit(0, "pt"),
+    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0),
+    legend.key.spacing.x = unit(0.08, "cm")
   ) -> p
 p
+# ggsave(
+#   filename = "Average_YEAR_ASDN.png",
+#   plot = p,
+#   path = here("Figs/ClusterTimeseries"),
+#   device = ragg::agg_png,
+#   width = 40,
+#   height = 25.4,
+#   units = "cm",
+#   dpi = "retina"
+# )
 ggsave(
-  filename = "Average_YEAR_ASDN.png",
+  filename = "fig_3.tiff",
   plot = p,
-  path = here("Figs/ClusterTimeseries"),
-  device = ragg::agg_png,
-  width = 40,
-  height = 25.4,
-  units = "cm",
-  dpi = "retina"
+  path = here("Figs/Manuscript/"),
+  device = ragg::agg_tiff,
+  width = 7.1,
+  height = 5,
+  units = "in",
+  dpi = "retina",
+  bg = "white"
 )
 ```
 
@@ -3990,7 +4458,7 @@ clustered_dat |>
   drop_na(Cluster) |>
   ggplot(aes(x = Date, y = DOpctsat.amp, color = Cluster)) +
   geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
   scale_color_manual(values = cluster_colors, name = "Cluster") +
   ylim(0, 100) +
   scale_x_date(labels = date_format("%b '%y")) +
@@ -4016,7 +4484,7 @@ clustered_dat |>
   drop_na(Cluster) |>
   ggplot(aes(x = Date, y = minDO.pctsat, color = Cluster)) +
   geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
   scale_color_manual(values = cluster_colors, name = "Cluster") +
   ylim(0, 100) +
   scale_x_date(labels = date_format("%b '%y")) +
@@ -4042,7 +4510,7 @@ clustered_dat |>
   drop_na(Cluster) |>
   ggplot(aes(x = Date, y = maxDO.pctsat, color = Cluster)) +
   geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
   scale_color_manual(values = cluster_colors, name = "Cluster") +
   ylim(0, 100) +
   scale_x_date(labels = date_format("%b '%y")) +
@@ -4069,7 +4537,7 @@ clustered_dat |>
   drop_na(Cluster) |>
   ggplot(aes(x = Date, y = DOSat.exc, color = Cluster)) +
   geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
   scale_color_manual(values = cluster_colors, name = "Cluster") +
   ylim(0, 1) +
   scale_x_date(labels = date_format("%b '%y")) +
@@ -4095,7 +4563,7 @@ clustered_dat |>
   drop_na(Cluster) |>
   ggplot(aes(x = Date, y = probHypSat, color = Cluster)) +
   geom_point(size = 3, alpha = 0.8, na.rm = TRUE) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1) +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
   scale_color_manual(values = cluster_colors, name = "Cluster") +
   ylim(0, 1) +
   scale_x_date(labels = date_format("%b '%y")) +
@@ -4121,7 +4589,7 @@ ggsave(
 ```{r}
 
 site_colors <- tibble(
-  kg_name = c(
+  name = c(
     "SA-1",
     "SA-2",
     "SP-1",
@@ -4144,8 +4612,8 @@ site_colors <- tibble(
 ) |>
   tibble::deframe()
 clustered_dat |>
-  filter(!(kg_name %in% c("SA-1", "SA-2"))) |>
-  group_by(kg_name) |>
+  filter(!(name %in% c("SA-1", "SA-2"))) |>
+  group_by(name) |>
   mutate(
     headGradient_scaled = scales::rescale(headGradient_1d, to = c(0, 100))
   ) |>
@@ -4163,7 +4631,7 @@ clustered_dat |>
     linewidth = 1,
     na.rm = TRUE
   ) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1, drop = FALSE) +
+  facet_wrap(~name, scales = "free_y", ncol = 1, drop = FALSE) +
   scale_color_manual(
     values = cluster_colors,
     name = "Cluster",
@@ -4190,10 +4658,10 @@ ggsave(
 )
 
 clustered_dat |>
-  group_by(kg_name) |>
+  group_by(name) |>
   mutate(
     active_upstream_length = active_upstream_length /
-      max(active_upstream_length, na.rm = T) *
+      max(active_upstream_length, na.rm = TRUE) *
       100
   ) |>
   ungroup() |>
@@ -4210,7 +4678,7 @@ clustered_dat |>
     linewidth = 1,
     na.rm = TRUE
   ) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1, drop = FALSE) +
+  facet_wrap(~name, scales = "free_y", ncol = 1, drop = FALSE) +
   scale_color_manual(
     values = cluster_colors,
     name = "Cluster",
@@ -4238,10 +4706,10 @@ ggsave(
 
 
 clustered_dat |>
-  group_by(kg_name) |>
+  group_by(name) |>
   mutate(
     active_network_length_m = active_network_length_m /
-      max(active_network_length_m, na.rm = T) *
+      max(active_network_length_m, na.rm = TRUE) *
       100
   ) |>
   ungroup() |>
@@ -4259,10 +4727,10 @@ clustered_dat |>
     alpha = 0.7,
     na.rm = TRUE
   ) +
-  facet_wrap(~kg_name, scales = "fixed", ncol = 1, drop = FALSE) +
+  facet_wrap(~name, scales = "fixed", ncol = 1, drop = FALSE) +
   scale_color_manual(
     values = cluster_colors,
-    name = "",
+    name = "State",
     labels = c("Oxygenated", "Transitional", "Hypoxic"),
     na.translate = FALSE
   ) +
@@ -4310,7 +4778,7 @@ clustered_dat |>
     linewidth = 1,
     na.rm = TRUE
   ) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1, drop = FALSE) +
+  facet_wrap(~name, scales = "free_y", ncol = 1, drop = FALSE) +
   scale_color_manual(
     values = cluster_colors,
     name = "Cluster",
@@ -4339,7 +4807,7 @@ ggsave(
 clustered_dat |>
   ggplot(aes(x = Date)) +
   geom_point(
-    aes(y = avgDO.pctsat, color = kg_name),
+    aes(y = avgDO.pctsat, color = name),
     size = 1,
     alpha = 0.8,
     na.rm = TRUE
@@ -4350,7 +4818,7 @@ clustered_dat |>
     linewidth = 1,
     na.rm = TRUE
   ) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1, drop = FALSE) +
+  facet_wrap(~name, scales = "free_y", ncol = 1, drop = FALSE) +
   scale_color_manual(
     values = site_colors,
     name = "Cluster",
@@ -4377,7 +4845,7 @@ ggsave(
 )
 
 clustered_dat |>
-  group_by(kg_name) |>
+  group_by(name) |>
   mutate(a_cent = scales::rescale(a_cent, to = c(0, 100))) |>
   ungroup() |>
   ggplot(aes(x = Date)) +
@@ -4388,7 +4856,7 @@ clustered_dat |>
     na.rm = TRUE
   ) +
   geom_line(aes(y = a_cent), color = "black", linewidth = 1, na.rm = TRUE) +
-  facet_wrap(~kg_name, scales = "free_y", ncol = 1, drop = FALSE) +
+  facet_wrap(~name, scales = "free_y", ncol = 1, drop = FALSE) +
   scale_color_manual(
     values = cluster_colors,
     name = "Cluster",
@@ -4419,8 +4887,8 @@ ggsave(
 
 ```{r}
 site_plot_data <- clustered_dat |>
-  filter(!(kg_name %in% c("SA-1", "SA-2"))) |>
-  select(kg_name, Date, avgDO.pctsat, headGradient_1d, Cluster) |>
+  filter(!(name %in% c("SA-1", "SA-2"))) |>
+  select(name, Date, avgDO.pctsat, headGradient_1d, Cluster) |>
   pivot_longer(
     cols = c(avgDO.pctsat, headGradient_1d),
     names_to = "Variable",
@@ -4462,13 +4930,13 @@ site_faceted_plot <- site_plot_data |>
   ) +
   geom_hline(
     data = filter(site_plot_data, Variable == "Head Gradient") |>
-      distinct(Variable, kg_name),
+      distinct(Variable, name),
     aes(yintercept = 0),
     linetype = "dashed",
     color = "grey50"
   ) +
   facet_grid(
-    Variable ~ kg_name,
+    Variable ~ name,
     scales = "free_y",
     labeller = custom_labeller
   ) +
@@ -4499,24 +4967,24 @@ ggsave(
 )
 ```
 
-## Stacked Bars
+# Stacked Bars
 
 ```{r}
 # Create month column and calculate frequencies
 cluster_freq <- clustered_dat |>
   mutate(
-    Month = factor(lubridate::month(Date, label = T))
+    Month = factor(lubridate::month(Date, label = TRUE))
   ) |>
   drop_na(Cluster) |>
-  group_by(kg_name, Month, Cluster) |>
+  group_by(name, Month, Cluster) |>
   summarise(count = n(), .groups = 'drop')
 
 monthlyPercWet <- allDat |>
-  left_join(site_meta |> select(Site, kg_name), by = "Site") |>
+  left_join(site_meta |> select(Site, name), by = "Site") |>
   mutate(,
     Month = factor(lubridate::month(Date, label = TRUE))
   ) |>
-  group_by(kg_name, Month) |>
+  group_by(name, Month) |>
   summarise(
     meanPercWet = mean(percent_network_wet, na.rm = TRUE),
     .groups = "drop"
@@ -4534,7 +5002,7 @@ cluster_freq |>
     shape = 21,
     fill = "black"
   ) +
-  facet_wrap(~kg_name, ncol = 3) +
+  facet_wrap(~name, ncol = 3) +
   scale_fill_manual(
     values = cluster_colors,
     name = "State",
@@ -4577,7 +5045,7 @@ cluster_freq |>
   #filter(!Month %in% c("Oct", "Nov", "Dec")) |>
   ggplot(aes(x = Month, y = count, fill = Cluster)) +
   geom_bar(stat = "identity", position = "fill") +
-  facet_wrap(~kg_name, nrow = 2) +
+  facet_wrap(~name, nrow = 2) +
   scale_fill_manual(
     values = cluster_colors,
     name = "State",
@@ -4610,18 +5078,18 @@ p
 all_months <- unique(cluster_freq$Month) # or use factor levels to preserve order
 
 cluster_freq_plot <- cluster_freq |>
-  complete(Month = all_months, kg_name) |>
-  group_by(Month, kg_name) |>
+  complete(Month = all_months, name) |>
+  group_by(Month, name) |>
   mutate(has_data = any(!is.na(count) & count > 0)) |>
   ungroup() |>
   filter(!is.na(Cluster)) |> # drop NAs introduced by complete()
   bind_rows(
     cluster_freq |>
-      complete(Month = all_months, kg_name) |>
-      group_by(Month, kg_name) |>
+      complete(Month = all_months, name) |>
+      group_by(Month, name) |>
       filter(all(is.na(count) | count == 0)) |>
       ungroup() |>
-      distinct(Month, kg_name) |>
+      distinct(Month, name) |>
       mutate(Cluster = "No Data", count = 1)
   )
 
@@ -4630,10 +5098,10 @@ cluster_colors_plot <- c(cluster_colors, "No Data" = "grey80")
 cluster_freq_plot |>
   ggplot(aes(x = Month, y = count, fill = Cluster)) +
   geom_bar(stat = "identity", position = "fill") +
-  facet_wrap(~kg_name, nrow = 2) +
+  facet_wrap(~name, nrow = 2) +
   scale_fill_manual(
     values = cluster_colors_plot,
-    name = "",
+    name = "State",
     labels = c("Oxygenated", "Transitional", "Hypoxic", "No Data"),
     na.translate = FALSE
   ) +
@@ -4644,29 +5112,31 @@ cluster_freq_plot |>
     breaks = seq(0, 1, by = 0.25)
   ) +
   labs(x = "", y = "Proportion (%)") +
-  theme_few() +
+  #theme_few(base_size = 7, base_family = "Helvetica") +
+  guides(
+    fill = guide_legend(
+      override.aes = list(size = 2, alpha = 1),
+      keywidth = unit(0.3, "cm"),
+      keyheight = unit(0.3, "cm")
+    )
+  ) +
   theme(
     axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
-    text = element_text(size = 20),
-    legend.text = element_text(size = 20),
-    legend.title = element_text(size = 20),
-    axis.title = element_text(size = 20, face = "bold"),
-    axis.text = element_text(size = 20),
-    plot.title = element_text(size = 20, hjust = 0.5),
     plot.margin = grid::unit(c(0, 0, 0, 0), "lines"),
-    strip.text = element_text(face = "bold"),
-    legend.position = "bottom"
+    legend.margin = ggplot2::margin(t = -10, r = 0, b = 0, l = 0, unit = "pt"),
+    panel.grid = element_blank()
   ) -> p
 p
 ggsave(
-  filename = "clusterDist.png",
+  filename = "fig_4.tiff",
   plot = p,
-  path = here("Figs/"),
-  device = ragg::agg_png,
-  width = 40,
-  height = 20,
-  units = "cm",
-  dpi = "retina"
+  path = here("Figs/Manuscript"),
+  device = ragg::agg_tiff,
+  width = 7,
+  height = 3,
+  units = "in",
+  dpi = "retina",
+  bg = "white"
 )
 ```
 
@@ -4677,10 +5147,10 @@ rf_dat <- clustered_dat |>
   group_by(Site) |>
   mutate(
     active_network_length_m = active_network_length_m /
-      max(active_network_length_m, na.rm = T) *
+      max(active_network_length_m, na.rm = TRUE) *
       100,
     active_upstream_length = active_upstream_length /
-      max(active_upstream_length, na.rm = T) *
+      max(active_upstream_length, na.rm = TRUE) *
       100
   ) |>
   ungroup() |>
@@ -4711,7 +5181,7 @@ rf_dat <- clustered_dat |>
   drop_na(Cluster)
 
 
-png(here("Figs/Corr_00.png"), width = 2160, height = 2160)
+ragg::agg_png(here("Figs/Corr_00.png"), width = 2160, height = 2160)
 rf_dat |>
   group_by(Site) |>
   mutate(across(where(is.numeric), ~ scale(.)[, 1])) |>
@@ -4745,7 +5215,7 @@ rf_dat |>
   })()
 dev.off()
 
-png(here("Figs/Corr_50.png"), width = 2160, height = 2160)
+ragg::agg_png(here("Figs/Corr_50.png"), width = 2160, height = 2160)
 rf_dat |>
   group_by(Site) |>
   mutate(across(where(is.numeric), ~ scale(.)[, 1])) |>
@@ -4780,7 +5250,7 @@ rf_dat |>
   })()
 dev.off()
 
-png(here("Figs/Corr_75.png"), width = 2160, height = 2160)
+ragg::agg_png(here("Figs/Corr_75.png"), width = 2160, height = 2160)
 rf_dat |>
   group_by(Site) |>
   mutate(across(where(is.numeric), ~ scale(.)[, 1])) |>
@@ -4816,7 +5286,7 @@ rf_dat |>
 dev.off()
 
 
-png(here("Figs/Corr_70.png"), width = 2160, height = 2160)
+ragg::agg_png(here("Figs/Corr_70.png"), width = 2160, height = 2160)
 rf_dat |>
   group_by(Site) |>
   mutate(across(where(is.numeric), ~ scale(.)[, 1])) |>
@@ -4855,147 +5325,178 @@ dev.off()
 ## Look at vars to standardize
 
 ```{r}
+source(here("Code/functions/rf_model.R"))
+
 # density plots with means
 dat_dens <- clustered_dat |>
   filter(PPT_1d < 1, Q_1d < 5) |>
   select(
-    kg_name,
+    name,
     Date,
     active_network_length_m,
-    PPT_1d,
-    Q_1d,
-    Depth_1d,
-    ET_1d,
+    PPT_0d = PPT_1d,
+    Q_0d = Q_1d,
+    Depth_0d = Depth_1d,
+    ET_0d = ET_1d,
     avgPar,
-    headGradient_1d
+    headGradient_0d = headGradient_1d,
+    water.temp
+  ) |>
+  mutate(
+    active_network_length_m = active_network_length_m /
+      max(active_network_length_m, na.rm = TRUE) *
+      100,
+    .by = "name"
   ) |>
   pivot_longer(
-    cols = -c(kg_name, Date),
+    cols = -c(name, Date),
     names_to = "variable",
     values_to = "value"
   )
 
 means_dens <- dat_dens |>
-  group_by(kg_name, variable) |>
+  group_by(name, variable) |>
   summarise(mean_val = mean(value, na.rm = TRUE), .groups = "drop")
 
-ggplot(dat_dens, aes(x = value, fill = kg_name)) +
+
+ggplot(dat_dens, aes(x = value, fill = name)) +
   geom_density(position = "identity", alpha = 0.5, na.rm = TRUE) +
   geom_vline(
     data = means_dens,
-    aes(xintercept = mean_val, color = kg_name),
+    aes(xintercept = mean_val, color = name),
     linetype = "dashed",
     linewidth = 0.6,
     show.legend = FALSE,
     na.rm = TRUE
   ) +
+  scale_x_continuous(expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name),
+    name = NULL
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name),
+    name = NULL
   ) +
   labs(title = "RF Variables") +
-  facet_wrap(~variable, scales = "free") +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1)) -> p
+  facet_wrap(
+    vars(variable),
+    scales = "free",
+    labeller = labeller(variable = var_names)
+  ) +
+  theme() -> p
 p
 ggsave(
   filename = "vars_dens.png",
   plot = p,
   path = here::here("Figs/Supplement/"),
   width = 40,
-  height = 20,
+  height = 30,
   units = "cm",
-  dpi = "retina"
+  dpi = "retina",
+  device = ragg::agg_png
 )
 
 
 # Z-Score transformed density plots
 dat_dens_z <- clustered_dat |>
-  group_by(kg_name) |>
+  group_by(name) |>
   mutate(across(where(is.numeric), ~ scale(.)[, 1])) |>
   ungroup() |>
   select(
-    kg_name,
+    name,
     Date,
     active_network_length_m,
-    PPT_1d,
-    Q_1d,
-    Depth_1d,
-    ET_1d,
+    PPT_0d = PPT_1d,
+    Q_0d = Q_1d,
+    Depth_0d = Depth_1d,
+    ET_0d = ET_1d,
     avgPar,
-    headGradient_1d
+    headGradient_0d = headGradient_1d,
+    water.temp
   ) |>
   pivot_longer(
-    cols = -c(kg_name, Date), # keep Site and Date, melt everything else
+    cols = -c(name, Date), # keep Site and Date, melt everything else
     names_to = "variable",
     values_to = "value"
   )
 means_dens_z <- dat_dens_z |>
-  group_by(kg_name, variable) |>
+  group_by(name, variable) |>
   summarise(mean_val = mean(value, na.rm = TRUE), .groups = "drop")
 
 ggplot(
   dat_dens_z |>
     filter(
-      (variable == "Q_1d" & value < 4) |
-        (variable == "PPT_1d" & value < 2.5) |
-        !(variable %in% c("Q_1d", "PPT_1d"))
+      (variable == "Q_0d" & value < 4) |
+        (variable == "PPT_0d" & value < 2.5) |
+        !(variable %in% c("Q_0d", "PPT_0d"))
     ),
-  aes(x = value, fill = kg_name)
+  aes(x = value, fill = name)
 ) +
   geom_density(position = "identity", alpha = 0.5, na.rm = TRUE) +
   geom_vline(
     data = means_dens_z,
-    aes(xintercept = mean_val, color = kg_name),
+    aes(xintercept = mean_val, color = name),
     linetype = "dashed",
     linewidth = 0.6,
     show.legend = FALSE,
     na.rm = TRUE
   ) +
+  scale_x_continuous(expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name),
+    name = NULL
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name),
+    name = NULL
   ) +
   labs(title = "RF Variables Z-Score Transformed") +
-  facet_wrap(~variable, scales = "free") +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1)) -> p
+  facet_wrap(
+    vars(variable),
+    scales = "free",
+    labeller = labeller(variable = var_names)
+  ) +
+  theme() -> p
 p
 ggsave(
   filename = "vars_dens_zscore.png",
   plot = p,
   path = here::here("Figs/Supplement/"),
   width = 40,
-  height = 20,
+  height = 30,
   units = "cm",
-  dpi = "retina"
+  dpi = "retina",
+  device = ragg::agg_png
 )
 
 # 0-100 transformed density plots
 dat_dens_scaled <- clustered_dat |>
+  filter(PPT_1d < 1, Q_1d < 5) |>
   select(
-    kg_name,
+    name,
     Date,
     active_network_length_m,
-    PPT_1d,
-    Q_1d,
-    Depth_1d,
-    ET_1d,
+    PPT_0d = PPT_1d,
+    Q_0d = Q_1d,
+    Depth_0d = Depth_1d,
+    ET_0d = ET_1d,
     avgPar,
-    headGradient_1d
+    headGradient_0d = headGradient_1d,
+    water.temp
   ) |>
   pivot_longer(
-    cols = -c(kg_name, Date),
+    cols = -c(name, Date),
     names_to = "variable",
     values_to = "value"
   ) |>
-  group_by(kg_name, variable) |>
+  group_by(name, variable) |>
   mutate(
     scaled_value = (value - min(value, na.rm = TRUE)) /
       (max(value, na.rm = TRUE) - min(value, na.rm = TRUE)) *
@@ -5004,45 +5505,54 @@ dat_dens_scaled <- clustered_dat |>
   ungroup()
 
 means_dens_scaled <- dat_dens_scaled |>
-  group_by(kg_name, variable) |>
+  group_by(name, variable) |>
   summarise(mean_val = mean(scaled_value, na.rm = TRUE), .groups = "drop")
 
-ggplot(dat_dens_scaled, aes(x = scaled_value, fill = kg_name)) +
+ggplot(dat_dens_scaled, aes(x = scaled_value, fill = name)) +
   geom_density(position = "identity", alpha = 0.5, na.rm = TRUE) +
   geom_vline(
     data = means_dens_scaled,
-    aes(xintercept = mean_val, color = kg_name),
+    aes(xintercept = mean_val, color = name),
     linetype = "dashed",
     linewidth = 0.6,
     show.legend = FALSE,
     na.rm = TRUE
   ) +
+  scale_x_continuous(expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name),
+    name = NULL
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name),
+    name = NULL
   ) +
   labs(title = "RF Variables 0-100 Scale") +
-  facet_wrap(~variable, scales = "free") +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1)) -> p
+  facet_wrap(
+    vars(variable),
+    scales = "free",
+    labeller = labeller(variable = var_names)
+  ) +
+  theme() -> p
 p
 ggsave(
   filename = "vars_dens_0-100.png",
   plot = p,
   path = here("Figs/Supplement/"),
   width = 40,
-  height = 20,
+  height = 30,
   units = "cm",
-  dpi = "retina"
+  dpi = "retina",
+  device = ragg::agg_png
 )
 
 # Site centered density plots
 dat_dens_cent <- clustered_dat |>
   select(
-    kg_name,
+    name,
     Date,
     active_network_length_m,
     PPT_1d,
@@ -5053,17 +5563,17 @@ dat_dens_cent <- clustered_dat |>
     headGradient_1d
   ) |>
   pivot_longer(
-    cols = -c(kg_name, Date),
+    cols = -c(name, Date),
     names_to = "variable",
     values_to = "value"
   ) |>
-  group_by(kg_name, variable) |>
+  group_by(name, variable) |>
   mutate(
     value = value - mean(value, na.rm = TRUE)
   ) |>
   ungroup()
 means_dens_cent <- dat_dens_z |>
-  group_by(kg_name, variable) |>
+  group_by(name, variable) |>
   summarise(mean_val = mean(value, na.rm = TRUE), .groups = "drop")
 
 ggplot(
@@ -5073,24 +5583,24 @@ ggplot(
         (variable == "PPT_1d" & value < 2.5) |
         !(variable %in% c("Q_1d", "PPT_1d"))
     ),
-  aes(x = value, fill = kg_name)
+  aes(x = value, fill = name)
 ) +
   geom_density(position = "identity", alpha = 0.5, na.rm = TRUE) +
   geom_vline(
     data = means_dens_cent,
-    aes(xintercept = mean_val, color = kg_name),
+    aes(xintercept = mean_val, color = name),
     linetype = "dashed",
     linewidth = 0.6,
     show.legend = FALSE,
     na.rm = TRUE
   ) +
   scale_fill_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   scale_color_manual(
-    values = setNames(site_meta$color, site_meta$kg_name),
-    breaks = levels(site_meta$kg_name)
+    values = setNames(site_meta$color, site_meta$name),
+    breaks = levels(site_meta$name)
   ) +
   labs(title = "RF Variables Centered") +
   facet_wrap(~variable, scales = "free") +
@@ -5141,7 +5651,7 @@ metric_names <- c(
 # Pivot data long
 plot_data <- rf_dat |>
   filter(!is.na(Cluster)) |>
-  select(kg_name, Cluster, any_of(metrics)) |>
+  select(name, Cluster, any_of(metrics)) |>
   pivot_longer(
     cols = any_of(metrics),
     names_to = "Metric",
@@ -5152,7 +5662,7 @@ plot_data <- rf_dat |>
   )
 
 
-p <- ggplot(plot_data, aes(x = kg_name, y = Value, fill = Cluster)) +
+p <- ggplot(plot_data, aes(x = name, y = Value, fill = Cluster)) +
   geom_boxplot(
     outlier.shape = NA,
     position = position_dodge(width = 0.75),
@@ -5195,11 +5705,11 @@ evaluate_lag <- function(dat, var, lag_k) {
   # Case weights
   cluster_counts <- table(dat$Cluster)
   #cluster_weights <- sqrt(max(cluster_counts) / cluster_counts)
-  cluster_weights <- c("1" = .2, "2" = .3, "3" = .5)
+  cluster_weights <- c("1" = 0.2, "2" = 0.3, "3" = 0.5)
   roll_var <- paste0(var, "_roll", lag_k)
 
   dat_roll <- dat |>
-    group_by(Site, kg_name) |>
+    group_by(Site, name) |>
     arrange(Date) |>
     mutate(
       "{roll_var}" := slider::slide_dbl(
@@ -5273,8 +5783,8 @@ grid <- tidyr::expand_grid(
 lagged_data <- dailyDat |>
   as_tibble() |>
   # group_by(Site) |>
-  # mutate(active_network_length_m = active_network_length_m/max(active_network_length_m, na.rm = T)*100,
-  #        active_upstream_length = active_upstream_length/max(active_upstream_length, na.rm = T)*100) |>
+  # mutate(active_network_length_m = active_network_length_m/max(active_network_length_m, na.rm = TRUE)*100,
+  #        active_upstream_length = active_upstream_length/max(active_upstream_length, na.rm = TRUE)*100) |>
   # ungroup() |>
   select(-ends_with(c("_7d", "_14d", "_30d", "_60d"))) |>
   rename_with(~ gsub("_1d$", "", .x), ends_with("_1d")) |>
@@ -5300,10 +5810,10 @@ lagged_data <- dailyDat |>
     )
   ) |>
   left_join(
-    pca_scores |> select(kg_name, Date, Cluster),
-    by = c("kg_name", "Date")
+    pca_scores |> select(name, Date, Cluster),
+    by = c("name", "Date")
   ) |>
-  relocate(c("kg_name", "Cluster"), .after = Site) |>
+  relocate(c("name", "Cluster"), .after = Site) |>
   arrange(Site, Date)
 
 
@@ -5317,7 +5827,7 @@ lagged_data_scaled <- lagged_data |>
   # # )) |>
   mutate(
     active_network_length_m = active_network_length_m /
-      max(active_network_length_m, na.rm = T) *
+      max(active_network_length_m, na.rm = TRUE) *
       100
   ) # |>
 # mutate(
@@ -5352,7 +5862,7 @@ best_points <- lag_results |>
   mutate(
     best_mean = max(mean, na.rm = TRUE)
   ) |>
-  filter(mean >= best_mean * .97) |>
+  filter(mean >= best_mean * 0.97) |>
   slice_min(lag, n = 1) |>
   ungroup() |>
   select(-best_mean) |>
@@ -5469,7 +5979,7 @@ for (i in seq_len(nrow(best_lag))) {
   col_name <- paste0(var, "_", lagn, "d")
 
   best_lags_data <- best_lags_data |>
-    group_by(Site, name, kg_name) |>
+    group_by(Site, name) |>
     arrange(Date) |>
     mutate(
       !!col_name := slider::slide_dbl(
@@ -5494,7 +6004,14 @@ best_lags_data <- best_lags_data |>
   )) |>
   ungroup()
 
-png(here("Figs/best_lag_corr.png"), width = 2160, height = 2160)
+
+ragg::agg_png(
+  here("Figs/best_lag_corr.png"),
+  width = 2160,
+  height = 2160,
+  res = 300,
+  background = "#00000000"
+)
 best_lags_data |>
   select(where(is.numeric)) |>
   cor(use = "complete.obs") |>
@@ -5510,9 +6027,13 @@ best_lags_data |>
       tl.pos = "d",
       tl.col = "black",
       diag = TRUE,
-      tl.cex = 3,
-      number.cex = 4,
-      cl.cex = 3,
+      # tl.cex = 3,
+      # number.cex = 4,
+      # cl.cex = 3,
+      tl.srt = 0,
+      tl.cex = 0.75, # diagonal labels
+      number.cex = 0.75, # correlation values
+      cl.cex = 0.75, # colorbar labels
       col = colorRampPalette(c("#e8000d", "#dde5ed", "#0051ba"))(200),
       col.lim = c(-1, 1),
     )
@@ -6196,7 +6717,7 @@ ggplot(fold_long, aes(x = Date, y = fct_rev(fold), color = role)) +
 source(here("Code/Functions/rf_testing.R"))
 
 rf_lagged_mod <- fit_full_model_new(
-  df = best_lags_data |> select(-kg_name),
+  df = best_lags_data |> select(-name),
   label = "best_lag_rounded_scaled",
   class_weights = c("1" = 0.2, "2" = 0.6, "3" = 0.5),
   quiet = TRUE
@@ -6340,7 +6861,7 @@ conf_mat_plt <- ggplot(conf_mat) +
     legend.key.width = unit(1.5, "cm"),
     legend.key.height = unit(0.3, "cm"),
     legend.title = element_text(vjust = 1),
-    axis.text.y = element_text(angle = 90, hjust = .5)
+    axis.text.y = element_text(angle = 90, hjust = 0.5)
   )
 conf_mat_plt
 ```
@@ -6396,7 +6917,12 @@ pretty_names <- var_names[colnames(cor_mat)] |>
 dimnames(cor_mat) <- list(pretty_names, pretty_names)
 dimnames(test_res$p) <- list(pretty_names, pretty_names)
 
-png(here("Figs/best_lag_corr.png"), width = 2160, height = 2160, res = 300)
+ragg::agg_png(
+  here("Figs/best_lag_corr.png"),
+  width = 2160,
+  height = 2160,
+  res = 300
+)
 
 corrplot(
   cor_mat,
@@ -6407,7 +6933,7 @@ corrplot(
   tl.pos = "d",
   tl.col = "black",
   tl.cex = 0.75,
-  diag = T,
+  diag = TRUE,
   p.mat = test_res$p,
   sig.level = 0.05,
   insig = "blank",
@@ -6937,7 +7463,7 @@ conf_mat_plt <- ggplot(conf_mat) +
     legend.key.width = unit(1.5, "cm"),
     legend.key.height = unit(0.3, "cm"),
     legend.title = element_text(vjust = 1),
-    axis.text.y = element_text(angle = 90, hjust = .5)
+    axis.text.y = element_text(angle = 90, hjust = 0.5)
   )
 conf_mat_plt
 shap_imp
@@ -7030,7 +7556,7 @@ conf_mat_loso_plt <- ggplot(conf_mat_loso) +
     legend.key.width = unit(1.5, "cm"),
     legend.key.height = unit(0.3, "cm"),
     legend.title = element_text(vjust = 1),
-    axis.text.y = element_text(angle = 90, hjust = .5)
+    axis.text.y = element_text(angle = 90, hjust = 0.5)
   )
 
 ggsave(

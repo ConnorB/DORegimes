@@ -1,16 +1,39 @@
 ---
 title: "KFH01 Konza Prairie Fire History"
 subtitle: "Package ID knb-lter-knz.42.25 (EDI / PASTA)"
-format: html
+author: CLB
+date: last-modified
+toc: true
+format:
+  html:
+    code-fold: true
+    code-summary: "Show the code"
+    code-link: true
+    code-tools: true
+    grid:
+      body-width: 1200px
+    fig-width: 10
+    fig-height: 7
+    fig-dpi: 300
 ---
 
+# Setup
 
 ```{r}
+#| echo: false
+knitr::opts_chunk$set(results = "hold", fig.show = "hold")
+```
+
+```{r}
+here::i_am("Code/Konza_Burns.qmd")
+library(here)
 library(tidyverse)
 library(sf)
 library(httr2)
-
+library(flextable)
+library(gt)
 options(HTTPUserAgent = "EDI_CodeGen")
+knitr::opts_chunk$set(results = "hold", fig.show = "hold")
 ```
 
 ## Authentication
@@ -32,14 +55,16 @@ edi_token <- function(key = Sys.getenv("EDI_API_KEY")) {
 }
 ```
 
-## Read the data
-Downloaded once and cached locally, so a later PASTA outage doesn't break the render.
+## Burn Data
+[KFH01 Konza prairie fire history](https://portal.edirepository.org/nis/mapbrowse?packageid=knb-lter-knz.42.25)
+Downloaded once and cached locally
 
 ```{r}
 #| label: read-data
 infile1 <- "https://pasta.lternet.edu/package/data/eml/knb-lter-knz/42/25/3565885edc7640f2276174ca1f00240b"
-cache_file <- tempfile(fileext = ".csv")
-
+cache_dir <- here("Data", ".cache")
+dir.create(cache_dir, showWarnings = FALSE, recursive = TRUE)
+cache_file <- file.path(cache_dir, "knb-lter-knz.42.25.csv")
 
 if (!file.exists(cache_file)) {
   request(infile1) |>
@@ -61,8 +86,9 @@ summary(burn_history)
 ```
 
 
-## Watershed boundaries
-
+# Watershed boundaries
+## LTER Watershed boundaries
+[Link to Watershed Treatments beginning in 2010 (GIS030)](https://maps-konza.hub.arcgis.com/datasets/konza::watershed-treatments-beginning-in-2010-gis030/about)
 ```{r}
 #| label: watershed-boundaries
 konza_watersheds <- function(layer = "GIS030") {
@@ -101,21 +127,26 @@ anti_join(
 
 ```{r}
 #| label: map-burns
+#| out-width: 100%
 knz_sheds_burns |>
   mutate(
     NAME = na_if(trimws(NAME), "")
   ) |>
   ggplot() +
   geom_sf(aes(fill = n_burns), color = "white", linewidth = 0.2) +
-  geom_sf_text(
+  geom_sf_label(
     aes(label = paste(NAME, " - ", CODE)),
-    size = 3,
-    color = "white"
+    size = 2.5,
+    linewidth = 0,
+    label.padding = unit(0.08, "lines"),
+    fill = scales::alpha("white", 0.8),
+    color = "grey15",
+    na.rm = TRUE
   ) +
   scale_fill_viridis_c(option = "inferno", na.value = "grey90") +
   labs(
     fill = "Burns Recorded",
-    title = "Konza Burns by Watershed"
+    title = "Konza Burns by Watershed (1972-2026)"
   ) +
   theme_bw() +
   theme(legend.position = "bottom")
@@ -123,24 +154,362 @@ knz_sheds_burns |>
 
 
 
+### AIMS watersheds (KNZ and SHN)
+
 ```{r}
 #| label: shane-creek-watershed
 
 aims_sheds <- st_read(
-  "/Users/connor/Library/CloudStorage/Dropbox/AIMS/GIS/Results/AIMS_GreatPlains.gpkg",
+  "~/Dropbox/AIMS/GIS/Results/AIMS_GreatPlains.gpkg",
   layer = "Watersheds",
   quiet = TRUE
 ) |>
   st_transform(crs = st_crs(knz_sheds_burns)) |>
-  filter(watershed %in% c("KNZ", "SHN"))
+  filter(watershed %in% c("KNZ", "SHN")) |>
+  mutate(
+    watershed = case_when(
+      watershed == "KNZ" ~ "GP-1",
+      watershed == "SHN" ~ "GP-2",
+      TRUE ~ NA_character_
+    )
+  )
 ```
 
 
 ```{r}
+#| out-width: 100%
 knz_sheds_burns |>
   mutate(
     NAME = na_if(trimws(NAME), "")
   ) |>
+  ggplot() +
+  geom_sf(
+    aes(fill = n_burns),
+    color = "white",
+    linewidth = 0.15
+  ) +
+  geom_sf(
+    data = aims_sheds,
+    fill = NA,
+    color = "cyan",
+    linewidth = 0.8
+  ) +
+  geom_sf_label(
+    aes(label = NAME),
+    size = 2.5,
+    linewidth = 0,
+    label.padding = unit(0.08, "lines"),
+    fill = scales::alpha("white", 0.8),
+    color = "grey15",
+    na.rm = TRUE
+  ) +
+  scale_fill_viridis_c(
+    name = "Number of Burns",
+    option = "inferno",
+    na.value = "grey92",
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      barwidth = unit(10, "cm"),
+      barheight = unit(0.3, "cm")
+    )
+  ) +
+  coord_sf(expand = FALSE) +
+  labs(
+    title = "Konza Burns by Watershed (1972-2026)",
+    x = NULL,
+    y = NULL
+  ) +
+  ggthemes::theme_few(base_size = 11) +
+  theme(
+    panel.grid.major = element_line(
+      color = "grey90",
+      linewidth = 0.25
+    ),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    axis.text = element_text(color = "grey40"),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+ggsave(
+  filename = here("Figs/konza_burns_1972_2026.png"),
+  device = ragg::agg_png,
+  width = 10,
+  height = 7,
+  dpi = 300,
+  units = "in"
+)
+```
+
+The same map, restricted to burns from 2021 through 2025, the study period.
+`burns_per_watershed_recent` counts only records in that window, so `n_burns` on this map
+means something different from `n_burns` on the full-history map above.
+
+```{r}
+#| label: join-spatial-recent
+burns_per_watershed_recent <- burn_history |>
+  filter(year(Date) >= 2021 & year(Date) <= 2024) |>
+  count(Watershed, name = "n_burns")
+
+knz_sheds_burns_recent <- knz_sheds |>
+  left_join(burns_per_watershed_recent, by = join_by(NAME == Watershed))
+```
+
+```{r}
+#| label: map-burns-recent
+#| out-width: 100%
+
+label_codes <- c(
+  "N01A",
+  "N01B",
+  "N02B",
+  "N04B",
+  "N04D",
+  "N20B",
+  "C3SA",
+  "C3SB",
+  "C3SC",
+  "WHIT",
+  "ALC1",
+  "ALC2"
+)
+library(ggspatial)
+
+knz_sheds_burns_recent |>
+  mutate(
+    NAME = na_if(trimws(CODE), "")
+  ) |>
+  ggplot() +
+  geom_sf(
+    aes(fill = n_burns),
+    color = "white",
+    linewidth = 0.15
+  ) +
+  geom_sf(
+    data = aims_sheds |> rename(Watershed = watershed),
+    fill = NA,
+    aes(color = Watershed),
+    linewidth = 0.8,
+  ) +
+  geom_sf_label(
+    data = knz_sheds_burns_recent |> filter(CODE %in% label_codes),
+    aes(label = CODE),
+    size = 2.5,
+    linewidth = 0,
+    label.padding = unit(0.08, "lines"),
+    fill = scales::alpha("white", 0.8),
+    color = "grey15",
+    na.rm = TRUE
+  ) +
+  scale_fill_viridis_c(
+    name = "Number of Burns",
+    option = "plasma",
+    na.value = "grey92",
+    #limits = c(0, 7),
+    oob = scales::squish,
+    breaks = scales::breaks_width(1),
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      barwidth = unit(5, "cm"),
+      barheight = unit(0.3, "cm")
+    )
+  ) +
+  annotation_scale(
+    location = "bl",
+    width_hint = 0.25,
+    style = "ticks"
+  ) +
+  annotation_north_arrow(
+    location = "br",
+    which_north = "true",
+    style = north_arrow_orienteering(),
+    height = unit(1, "cm"),
+    width = unit(1, "cm")
+  ) +
+  scale_color_manual(
+    values = c("GP-1" = "#613921", "GP-2" = "#F2C27B")
+  ) +
+  coord_sf(expand = FALSE) +
+  labs(
+    title = NULL,
+    x = NULL,
+    y = NULL
+  ) +
+  ggthemes::theme_few(base_size = 11) +
+  theme(
+    panel.grid.major = element_line(
+      color = "grey90",
+      linewidth = 0.25
+    ),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom",
+    legend.justification = "center",
+    axis.text = element_text(color = "grey40"),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+ggsave(
+  filename = here("Figs/konza_burns_2021_2024.png"),
+  device = ragg::agg_png,
+  width = 5.5,
+  height = 5.5,
+  dpi = 300,
+  units = "in"
+)
+```
+
+## Burns within the AIMS watersheds
+### Subwatersheds inside each AIMS watershed
+
+The AIMS layer has a higher resolution than the Konza layer. A plain intersection test keeps units that only touch an AIMS watershed along a boundary. The code below computes the overlap area of each unit and keeps only units where the AIMS watershed covers a real share of the unit's own area.
+
+The fire record and the GIS030 layer do not always name a unit the same way. GIS030 splits the ALC unit into 2 polygons, `CODE` `ALC1` and `ALC2`, and gives both the same
+generic `NAME`, `AL`. Every burn record for both polygons uses the single code `ALC`, which matches neither field. `burn_key()` below gives both ALC polygons the key `ALC`, so their burns are no longer dropped. Every other unit keeps its `NAME` as its key.
+
+```{r}
+#| label: sheds-in-aims
+
+overlap_min_frac <- 0.05
+
+burn_key <- function(name, code) {
+  if_else(str_starts(code, "ALC"), "ALC", trimws(name))
+}
+
+knz_sheds_area <- knz_sheds |>
+  filter(!CODE %in% c("UN05", "UN04")) |>
+  mutate(burn_key = burn_key(NAME, CODE)) |>
+  select(burn_key)
+knz_sheds_area$area <- st_area(knz_sheds_area)
+
+# A burn_key can span more than 1 polygon part (the ALC unit is 1 example),
+# so the total area of a unit is the sum of its parts, not the area of any
+# 1 row.
+key_area <- knz_sheds_area |>
+  st_drop_geometry() |>
+  summarize(shed_area = sum(area), .by = burn_key)
+
+# The total area of each AIMS watershed, so the overlap area of a unit can be
+# read as a percent of the whole watershed, not only as a percent of the
+# unit's own area.
+aims_sheds$watershed_area <- st_area(aims_sheds)
+aims_shed_area <- aims_sheds |>
+  st_drop_geometry() |>
+  summarize(watershed_area = sum(watershed_area), .by = watershed)
+
+overlap_by_part <- knz_sheds_area |>
+  st_intersection(select(aims_sheds, watershed))
+overlap_by_part$overlap_area <- st_area(overlap_by_part)
+
+sheds_in_aims <- overlap_by_part |>
+  st_drop_geometry() |>
+  summarize(overlap_area = sum(overlap_area), .by = c(burn_key, watershed)) |>
+  left_join(key_area, by = "burn_key") |>
+  left_join(aims_shed_area, by = "watershed") |>
+  mutate(
+    overlap_frac = as.numeric(overlap_area / shed_area),
+    pct_of_watershed = as.numeric(overlap_area / watershed_area) * 100
+  ) |>
+  filter(overlap_frac >= overlap_min_frac) |>
+  select(burn_key, watershed, overlap_frac, pct_of_watershed) |>
+  arrange(watershed, desc(overlap_frac))
+
+# A burn_key must map to 1 site. A duplicate here means a unit passes the
+# overlap threshold in both AIMS watersheds, and the join below needs a
+# fix before it can proceed.
+stopifnot(!anyDuplicated(sheds_in_aims$burn_key))
+
+sheds_in_aims
+```
+
+### Burn dates, counts, and percent of watershed burned
+
+```{r}
+#| label: burn-dates-in-aims
+
+burn_dates_in_aims <- burn_history |>
+  inner_join(sheds_in_aims, by = join_by(Watershed == burn_key)) |>
+  select(watershed, Watershed, Date, pct_of_watershed) |>
+  arrange(watershed, Date)
+
+n_burns <- burn_dates_in_aims |>
+  rename(sub_watershed = Watershed) |>
+  filter(year(Date) >= "2021" & year(Date) <= "2024") |>
+  # The source record splits some units into NE/SW halves (Code N01ANE and
+  # N01ASW for unit N1A, for example), both filed under the same Watershed
+  # value. When both halves burn on the same date, that unit gets 1 row for
+  # each half. distinct() collapses that back to 1 row per unit per date,
+  # since pct_of_watershed is a property of the whole unit, not of a half.
+  distinct(watershed, sub_watershed, Date, pct_of_watershed) |>
+  arrange(watershed, Date)
+
+n_burns_yr <- n_burns |>
+  mutate(year = year(Date)) |>
+  group_by(watershed, sub_watershed, pct_of_watershed, year) |>
+  summarise(n_burns = n(), .groups = "drop") |>
+  arrange(watershed, year)
+
+n_burns
+```
+
+### Publication table of burn events
+
+The manuscript is a Word document, so the table goes out as `flextable`, not `gt`.
+`n_burns_by_date` collapses `n_burns` to 1 row for each burn date, since several units
+usually burn on the same day: `fire_units` lists every unit burned that day, and
+`pct_of_watershed` is the sum of each unit's own percent, so it reads as the total share
+of the watershed burned that day. `as_grouped_data()` then puts each watershed in its own
+labeled group row, the way the manuscript groups results by site. `save_as_docx()` writes
+the table straight to a `.docx` file, ready to paste into the manuscript. This `.qmd`
+renders to HTML only to run the code, so the file, not the rendered page, is the
+deliverable here.
+
+```{r}
+#| label: n-burns-table
+
+n_burns_by_date <- n_burns |>
+  summarise(
+    fire_units = paste(sub_watershed, collapse = ", "),
+    pct_of_watershed = sum(pct_of_watershed),
+    .by = c(watershed, Date)
+  ) |>
+  arrange(watershed, Date)
+
+n_burns_ft <- n_burns_by_date |>
+  as_grouped_data(groups = "watershed") |>
+  flextable() |>
+  set_header_labels(
+    fire_units = "Fire Units",
+    Date = "Burn Date",
+    pct_of_watershed = "% of Watershed"
+  ) |>
+  colformat_date(j = "Date", fmt_date = "%m-%d-%Y") |>
+  colformat_double(j = "pct_of_watershed", digits = 1, suffix = "%") |>
+  bold(i = ~ !is.na(watershed), bold = TRUE) |>
+  autofit()
+
+n_burns_ft
+
+save_as_docx(
+  n_burns_ft,
+  path = here("Figs/n_burns_table.docx")
+)
+```
+
+### Map of burns inside the AIMS watersheds
+Check to make sure we got all the subwatersheds
+```{r}
+#| label: map-burns-in-aims
+#| out-width: 100%
+knz_sheds_burns |>
+  mutate(
+    NAME = na_if(trimws(NAME), ""),
+    burn_key = burn_key(NAME, CODE)
+  ) |>
+  filter(burn_key %in% burn_dates_in_aims$Watershed) |>
   ggplot() +
   geom_sf(aes(fill = n_burns), color = "white", linewidth = 0.2) +
   geom_sf(
@@ -149,15 +518,21 @@ knz_sheds_burns |>
     color = "cyan",
     linewidth = 1
   ) +
-  geom_sf_text(
-    aes(label = paste(NAME, "-", CODE)),
-    size = 3,
-    color = "white"
+  geom_sf_label(
+    aes(label = NAME),
+    size = 2.5,
+    linewidth = 0,
+    label.padding = unit(0.08, "lines"),
+    fill = scales::alpha("white", 0.8),
+    color = "grey15",
+    na.rm = TRUE
   ) +
-  scale_fill_viridis_c(option = "inferno", na.value = "grey90") +
-  labs(
-    fill = "Burns Recorded",
-    title = "Konza Burns by Watershed"
+  scale_fill_viridis_c(
+    option = "inferno",
+    na.value = "grey90",
+    guide = guide_colorbar(
+      barwidth = unit(12, "cm")
+    )
   ) +
   theme_bw() +
   theme(legend.position = "bottom")

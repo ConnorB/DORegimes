@@ -58,3 +58,8 @@ Results/
 
 # Rds
 *.rds
+
+# Quarto
+.vdoc.*
+*.rmarkdown
+
