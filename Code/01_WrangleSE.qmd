@@ -25,16 +25,16 @@ library(janitor)
 ```
 
 ```{r}
-seSites <- st_read("~/Dropbox/AIMS/GIS/Results/AIMS_SouthEast.gpkg", layer = "sites") |> 
-  filter(!sublocation == "HW") |> 
+seSites <- st_read("~/Dropbox/AIMS/GIS/Results/AIMS_SouthEast.gpkg", layer = "sites") |>
+  filter(!sublocation == "HW") |>
   st_transform(4326) |>
   mutate(
     lon = st_coordinates(geom)[, 1],
     lat = st_coordinates(geom)[, 2]
-  ) #|> 
+  ) #|>
   #st_transform(26916)
 
-seStreams <- st_read("~/Dropbox/AIMS/GIS/Results/AIMS_SouthEast.gpkg", layer = "streams") |> 
+seStreams <- st_read("~/Dropbox/AIMS/GIS/Results/AIMS_SouthEast.gpkg", layer = "streams") |>
   st_transform(4326)
 
 #seSites <- snap_points_to_lines(seSites, seStreams)
@@ -45,63 +45,63 @@ seStreams <- st_read("~/Dropbox/AIMS/GIS/Results/AIMS_SouthEast.gpkg", layer = "
 ## Q Data
 
 ```{r}
-########### Discharge from PT Pipeline ########### 
-seQ <- list.files(here("Data/SE/Q"), full.names = T) |> 
-  lapply(read_csv) |> 
-  bind_rows() |> 
-  rename(dateTime = datetime, Site = site, Q_Ls = Q.Ls) |> 
-  mutate(datetimeCDT = convert_to_datetime(dateTime, tz = "Etc/GMT+5", character_fun = lubridate::mdy_hm)) |> 
+########### Discharge from PT Pipeline ###########
+seQ <- list.files(here("Data/SE/Q"), full.names = T) |>
+  lapply(read_csv) |>
+  bind_rows() |>
+  rename(dateTime = datetime, Site = site, Q_Ls = Q.Ls) |>
+  mutate(datetimeCDT = convert_to_datetime(dateTime, tz = "Etc/GMT+5", character_fun = lubridate::mdy_hm)) |>
   mutate(Site = case_when(Site == "PRM01" ~ "PRF",
                           Site == "TLM01" ~ "TAL",
-                          Site == "WHM01" ~ "WHR")) |> 
-  mutate(dateTime = with_tz(datetimeCDT, tzone = "UTC")) |> 
-  select(-datetimeCDT, -year) |> 
-  arrange(Site, dateTime) |> 
+                          Site == "WHM01" ~ "WHR")) |>
+  mutate(dateTime = with_tz(datetimeCDT, tzone = "UTC")) |>
+  select(-datetimeCDT, -year) |>
+  arrange(Site, dateTime) |>
   distinct(Site, dateTime, .keep_all = TRUE)
 
 seQ |> janitor::get_dupes(Site, dateTime)
 
 
-talPT <- read_csv(here("Data/SE/TAL/LTM_tal_fix_padded.csv")) |> 
-  filter(siteId == "TLM01") |> 
-  filter(!is.na(sublocation)) |> 
-  rename(dateTime = datetime, Site = siteId) |> 
-  filter(!QAQC %in% c("E", "T", "Z", "ZD")) |> 
+talPT <- read_csv(here("Data/SE/TAL/LTM_tal_fix_padded.csv")) |>
+  filter(siteId == "TLM01") |>
+  filter(!is.na(sublocation)) |>
+  rename(dateTime = datetime, Site = siteId) |>
+  filter(!QAQC %in% c("E", "T", "Z", "ZD")) |>
   mutate(Site = case_when(Site == "TLM01" ~ "TAL", T ~ NA),
-         sublocation = "SW") |> 
+         sublocation = "SW") |>
   select(Site, dateTime, waterDepth_m = waterDepth_m_fix, sublocation, wetdry)
 talPT |> janitor::get_dupes(Site, dateTime)
 
-sePT <- list.files(here("Data/SE/PT"), pattern = "\\.csv$", full.names = TRUE, recursive = TRUE) |> 
+sePT <- list.files(here("Data/SE/PT"), pattern = "\\.csv$", full.names = TRUE, recursive = TRUE) |>
   # Exclude anything in an /Old/ directory
-  (\(x) x[!grepl("/Old/", x)])() |> 
-  lapply(read_csv) |> 
-  bind_rows() |> 
-  filter(!is.na(sublocation)) |> 
-  rename(dateTime = datetime) |> 
-  filter(!QAQC %in% c("E", "T", "Z", "ZD")) |> 
+  (\(x) x[!grepl("/Old/", x)])() |>
+  lapply(read_csv) |>
+  bind_rows() |>
+  filter(!is.na(sublocation)) |>
+  rename(dateTime = datetime) |>
+  filter(!QAQC %in% c("E", "T", "Z", "ZD")) |>
   mutate(
     watershed = case_when(
       startsWith(siteId, "P") ~ "PRF",
       startsWith(siteId, "T") ~ "TAL",
       startsWith(siteId, "W") ~ "WHR",
       TRUE ~ NA_character_
-    )) |>  
-  filter(siteId %in% c("TLM01", "PRM01", "WHM01")) |> 
-  select(Site = watershed, dateTime, sublocation, waterDepth_m, waterElevation_m, wetdry) |> 
+    )) |>
+  filter(siteId %in% c("TLM01", "PRM01", "WHM01")) |>
+  select(Site = watershed, dateTime, sublocation, waterDepth_m, waterElevation_m, wetdry) |>
   distinct(Site, dateTime, sublocation, .keep_all = TRUE)
 
-seHead <- sePT |> 
-  select(-waterDepth_m) |> 
+seHead <- sePT |>
+  select(-waterDepth_m) |>
   group_by(Site, sublocation) |>
   complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
   arrange(dateTime) |>
-  mutate(across(where(is.numeric), ~ na.approx(.x, na.rm = F, maxgap = 48))) |> 
+  mutate(across(where(is.numeric), ~ na.approx(.x, na.rm = F, maxgap = 48))) |>
   filter(minute(dateTime) %% 15 == 0) |>
-  ungroup() |> 
-  pivot_wider(names_from = sublocation, values_from = c(waterElevation_m, wetdry)) |> 
-  mutate(head_gradient = (waterElevation_m_PI-waterElevation_m_SW)) |> 
-  select(Site, dateTime, head_gradient) |> 
+  ungroup() |>
+  pivot_wider(names_from = sublocation, values_from = c(waterElevation_m, wetdry)) |>
+  mutate(head_gradient = (waterElevation_m_PI-waterElevation_m_SW)) |>
+  select(Site, dateTime, head_gradient) |>
   mutate(
     head_gradient = case_when(
       Site == "PRF" & (head_gradient >  0.2  | head_gradient < -0.15)  ~ NA_real_,
@@ -111,30 +111,30 @@ seHead <- sePT |>
     )
   )
 
-seDepth <- sePT |> 
-  select(-waterElevation_m) |> 
-  filter(sublocation == "SW") |> 
+seDepth <- sePT |>
+  select(-waterElevation_m) |>
+  filter(sublocation == "SW") |>
   group_by(Site) |>
   complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
   arrange(dateTime) |>
   filter(minute(dateTime) %% 15 == 0) |>
-  rename(swDepth = waterDepth_m) |> 
+  rename(swDepth = waterDepth_m) |>
   select(-sublocation)
 
 sePT |> janitor::get_dupes(Site, dateTime)
 
-seQ <- seQ |> 
+seQ <- seQ |>
   full_join(seHead) |>
-  full_join(seDepth) |> 
+  full_join(seDepth) |>
   group_by(Site) |>
   complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
   arrange(dateTime) |>
   mutate(across(where(is.numeric), ~ na.approx(.x, na.rm = F, maxgap = 48))) |>
   filter(minute(dateTime) %% 15 == 0) |>
-  ungroup() |> 
+  ungroup() |>
   group_by(Site) |>  # Group by Site
   #fill(wetdry_SW, .direction = "down") |>  # Fill NA values downward
-  ungroup() |> 
+  ungroup() |>
   write_csv("~/Dropbox/AIMS/GP-Metabolism/Data/SE/SE_Q.csv")
 seQ |> janitor::get_dupes(Site, dateTime)
 
@@ -167,25 +167,25 @@ dailyQ <- seQ[, .(
   minDepth = min(swDepth, na.rm = TRUE),
   maxDepth = max(swDepth, na.rm = TRUE),
   Depth_1d = mean(swDepth, na.rm = TRUE),
-  headGradient_1d = mean(head_gradient, na.rm = T) 
+  headGradient_1d = mean(head_gradient, na.rm = T)
 ), by = .(Site, Date = as.Date(dateTime))]
 # Replace NA/NaN in all numeric columns
 # dailyQ[, names(dailyQ)[sapply(dailyQ, is.numeric)] := lapply(.SD, function(x) fifelse(is.na(x), 0, x)), .SDcols = names(dailyQ)[sapply(dailyQ, is.numeric)]]
 
 # Calculate exceedance probabilities and scale depth
 plan(multisession)  # Enable parallelization
-dailyQ <- dailyQ |> 
-  group_split(Site) |> 
-  future_map_dfr(~ .x |> 
-                   mutate( 
+dailyQ <- dailyQ |>
+  group_split(Site) |>
+  future_map_dfr(~ .x |>
+                   mutate(
                           excProb = calc_exceedance_prob(Q_1d)),
-                 .options = furrr_options(seed = TRUE), 
-                 .progress = FALSE) |> 
+                 .options = furrr_options(seed = TRUE),
+                 .progress = FALSE) |>
   ungroup()
 plan(sequential)
 
 
-dailyQ <- dailyQ |> 
+dailyQ <- dailyQ |>
   select(Site, Date, minQ, maxQ, Q_1d, minDepth, maxDepth, Depth_1d, excProb, headGradient_1d)
 
 dailyQ |>
@@ -224,27 +224,27 @@ dailyQ |>
 site_ids <- seQ |> distinct(Site) |> pull()
 
 for (site_id in site_ids) {
-  
+
   # Filter data for current site
   seQ_site <- seQ |> filter(Site == site_id)
 
   # Prepare xts data
-  xts_data <- seQ_site |> 
-    select(dateTime, Q_Ls, swDepth) |> 
-    arrange(dateTime) |> 
+  xts_data <- seQ_site |>
+    select(dateTime, Q_Ls, swDepth) |>
+    arrange(dateTime) |>
     xts::xts(order.by = seQ_site$dateTime)
-  
+
   # Build dygraph with separate y-axes
   dy <- dygraph(xts_data, main = site_id) |>
     dySeries("Q_Ls", label = "Q (L/s)", axis = "y") |>
     dySeries("swDepth", label = "swDepth (m)", axis = "y2") |>
     dyOptions(colors = c("blue", "green")) |>
     dyAxis("y", label = "Q (L/s)") |>
-    dyAxis("y2", label = "Water Depth (m)") |> 
+    dyAxis("y2", label = "Water Depth (m)") |>
     dyRangeSelector() |>
       dyOptions(useDataTimezone = T, connectSeparatedPoints = F) |>
       dyLegend(show = "always", width = 400)
-  
+
    print(dy)
 }
 ```
@@ -253,14 +253,14 @@ for (site_id in site_ids) {
 
 ```{r}
 
-prfDO <- list.files(here("Data/SE/DO"), full.names = T) |> 
-  Filter(f = \(x) grepl("PRF", basename(x))) |> 
+prfDO <- list.files(here("Data/SE/DO"), full.names = T) |>
+  Filter(f = \(x) grepl("PRF", basename(x))) |>
   lapply(\(file) {
     read_csv(file, col_types = cols(.default = col_character())) |>
       mutate(Site = "PRF")
-  }) |> 
-  bind_rows() |> 
-  mutate(dateTime = mdy_hm(datetime.utc, tz = "UTC")) |> 
+  }) |>
+  bind_rows() |>
+  mutate(dateTime = mdy_hm(datetime.utc, tz = "UTC")) |>
   select(dateTime, Site, DO.obs = ODO_mg_L, temp.water = Temp_EXO_C)
 prfDO |> janitor::get_dupes(Site, dateTime)
 
@@ -271,28 +271,28 @@ whrDO <- list.files(here("Data/SE/DO"), full.names = TRUE) |>
     read_csv(file, col_types = cols(.default = col_character())) |>
       select(timestamp, DO.obs = ODO_mg_L, temp.water = Temp_EXO_C) |>
       mutate(Site = "WHR")
-  }) |> 
-  bind_rows() |> 
+  }) |>
+  bind_rows() |>
   mutate(dateTime_local = parse_date_time(timestamp, tz = "US/Central", orders = c("ymd HMS", "mdy HM")),
-         dateTime = with_tz(dateTime_local, tz = "UTC")) |> 
+         dateTime = with_tz(dateTime_local, tz = "UTC")) |>
     select(dateTime, Site, temp.water, DO.obs)
 whrDO |> janitor::get_dupes(Site, dateTime)
 
 
-talDO <- read_csv(here("Data/SE/DO/TLM01_oxy_20210915_20231231.csv"), col_types = cols(.default = col_character())) |> 
-  drop_na(datetime.local) |> 
+talDO <- read_csv(here("Data/SE/DO/TLM01_oxy_20210915_20231231.csv"), col_types = cols(.default = col_character())) |>
+  drop_na(datetime.local) |>
   mutate(datetime_ct = parse_date_time(datetime.local,
                                     orders = c("mdy HM", "mdy H", "mdy"),
-                                    tz = "US/Central")) |> 
+                                    tz = "US/Central")) |>
   mutate(dateTime = with_tz(datetime_ct, tzone = "UTC"),
-         Site = "TAL") |> 
-  drop_na(dateTime) |> 
+         Site = "TAL") |>
+  drop_na(dateTime) |>
   select(dateTime, Site, temp.water = Temp.C, DO.obs = DO.mgL)
 talDO |> janitor::get_dupes(Site, dateTime)
 
 
-talDO_24 <- read_csv(here("Data/SE/DO/TLM01_2024_CHECK.csv"), col_types = cols(.default = col_character())) |> 
-  filter(!is.na(datetime.utc)) |> 
+talDO_24 <- read_csv(here("Data/SE/DO/TLM01_2024_CHECK.csv"), col_types = cols(.default = col_character())) |>
+  filter(!is.na(datetime.utc)) |>
   select(datetime.utc, datetime.local, DO.obs = ODO_mg_L, temp.water = Temp_EXO_C) |>
   mutate(datetime.local = parse_date_time(datetime.local,
                                     orders = c("mdy HM", "mdy H", "mdy"), tz = "US/Central"),
@@ -300,20 +300,20 @@ talDO_24 <- read_csv(here("Data/SE/DO/TLM01_2024_CHECK.csv"), col_types = cols(.
                                     orders = c("mdy HM", "mdy H", "mdy")),
          offset = datetime.local - datetime.utc,
          dateTime = with_tz(datetime.utc, tz = "UTC"),
-         Site = "TAL") |> 
-  select(Site, dateTime, DO.obs, temp.water) |> 
+         Site = "TAL") |>
+  select(Site, dateTime, DO.obs, temp.water) |>
   distinct()
 talDO_24 |> janitor::get_dupes(Site, dateTime)
 
-talDO <- talDO |> 
+talDO <- talDO |>
   bind_rows(talDO_24)
 
-seDO <- prfDO |> 
-  bind_rows(whrDO) |> 
-  bind_rows(talDO) |> 
-  drop_na(dateTime) |> 
+seDO <- prfDO |>
+  bind_rows(whrDO) |>
+  bind_rows(talDO) |>
+  drop_na(dateTime) |>
   mutate(DO.obs = as.numeric(DO.obs),
-         temp.water = as.numeric(temp.water)) |> 
+         temp.water = as.numeric(temp.water)) |>
   group_by(Site) |>
   complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
   arrange(dateTime) |>
@@ -334,10 +334,10 @@ seDO |>
 ```
 
 ```{r}
-t <- seSites |> filter(siteId %in% c("PRM01", "TLM01", "WHM01")) |> 
+t <- seSites |> filter(siteId %in% c("PRM01", "TLM01", "WHM01")) |>
   select(Site = watershed, lon, lat) |> st_drop_geometry()
-do <- seDO |> 
-  left_join(t) |> 
+do <- seDO |>
+  left_join(t) |>
   mutate(solar.time = streamMetabolizer::convert_UTC_to_solartime(dateTime, lon, time.type = "mean solar"),
          is.day = calc_is_daytime(solar.time, lat = lat))
 
@@ -346,18 +346,18 @@ do <- seDO |>
 create_site_dygraph <- function(site_data, site_name) {
   # Sort by datetime
   site_data <- site_data %>% arrange(dateTime)
-  
+
   # Create xts object
   do_xts <- xts::xts(site_data$DO.obs, order.by = site_data$dateTime)
   names(do_xts) <- "DO_obs"
-  
+
   # Find night periods for shading
   site_data <- site_data %>%
     mutate(
       day_change = is.day != lag(is.day, default = TRUE),
       period_id = cumsum(day_change)
     )
-  
+
   # Get night periods
   night_periods <- site_data %>%
     filter(!is.day) %>%
@@ -367,29 +367,29 @@ create_site_dygraph <- function(site_data, site_name) {
       end = max(dateTime),
       .groups = 'drop'
     )
-  
+
   # Create the dygraph
   dg <- dygraph(do_xts, main = paste("Dissolved Oxygen -", site_name)) %>%
     dyAxis("y", label = "DO (mg/L)") %>%
     dyAxis("x", label = "Date/Time") %>%
     dyOptions(colors = c("blue"), strokeWidth = 1.5) %>%
     dyRangeSelector(height = 30)
-  
+
   # Add night shading
   if(nrow(night_periods) > 0) {
     for(i in 1:nrow(night_periods)) {
       dg <- dg %>%
-        dyShading(from = night_periods$start[i], 
-                  to = night_periods$end[i], 
+        dyShading(from = night_periods$start[i],
+                  to = night_periods$end[i],
                   color = "lightgray")
     }
   }
-  
+
   # Add styling
   dg <- dg %>%
     dyLegend(width = 400, show = "always") %>%
     dyOptions(drawGrid = TRUE, gridLineColor = "lightgray")
-  
+
   return(dg)
 }
 
@@ -414,11 +414,11 @@ for(site in sites) {
 ## BP Data
 
 ```{r}
-talBP <- read_csv(here("Data/SE/BP/TLM01_baro_20210928_20230808.csv"), col_names = c("index", "utc_5", "bp_kPa", "temp.air"), skip = 1) |> 
+talBP <- read_csv(here("Data/SE/BP/TLM01_baro_20210928_20230808.csv"), col_names = c("index", "utc_5", "bp_kPa", "temp.air"), skip = 1) |>
   mutate(dateTime = with_tz(mdy_hm(utc_5,tz = "Etc/GMT-5"), "UTC"),
-         Site = "TAL") |> 
-  select(-index, -utc_5) |> 
-  distinct(dateTime, Site, bp_kPa, temp.air) |> 
+         Site = "TAL") |>
+  select(-index, -utc_5) |>
+  distinct(dateTime, Site, bp_kPa, temp.air) |>
   group_by(Site) |>
   complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
   arrange(dateTime) |>
@@ -427,14 +427,14 @@ talBP <- read_csv(here("Data/SE/BP/TLM01_baro_20210928_20230808.csv"), col_names
   ungroup()
 
 
-date_range <- seDO |> 
-    group_by(Site) |> 
+date_range <- seDO |>
+    group_by(Site) |>
   summarise(start_date = min(dateTime, na.rm = T),
             end_date = max(dateTime, na.rm = T))
-selSites <- seSites |> 
-  filter(siteId %in% c("PRM01", "WHM01", "TLM01")) |> 
-  select(Site = watershed, elev_m = elevation, lat, lon) |> 
-  st_drop_geometry() |> 
+selSites <- seSites |>
+  filter(siteId %in% c("PRM01", "WHM01", "TLM01")) |>
+  select(Site = watershed, elev_m = elevation, lat, lon) |>
+  st_drop_geometry() |>
   left_join(date_range)
 
 
@@ -442,17 +442,17 @@ selSites <- seSites |>
 nasa_dat <- get_nasa_data(selSites)
 
 
-nasa_dat <- nasa_dat |> 
+nasa_dat <- nasa_dat |>
   group_by(Site) |>
   complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
   arrange(dateTime) |>
   mutate(across(where(is.numeric), ~ na.approx(.x, na.rm = F, maxgap = 4))) |>
   filter(minute(dateTime) %% 15 == 0) |>
-  ungroup() |> 
+  ungroup() |>
   mutate(
     bp_mb = PSC * 10, #Convert kilopascals to millibar
-    PAR.obs = convert_SW_to_PAR(ALLSKY_SFC_SW_DWN)) |> 
-  select(-ALLSKY_SFC_SW_DWN, -PSC) |> 
+    PAR.obs = convert_SW_to_PAR(ALLSKY_SFC_SW_DWN)) |>
+  select(-ALLSKY_SFC_SW_DWN, -PSC) |>
   rename(PPT_mm = PRECTOTCORR, air.temp = T2M)
 
 nasa_dat |> janitor::get_dupes(Site, dateTime)
@@ -462,12 +462,12 @@ nasa_dat |> janitor::get_dupes(Site, dateTime)
 ## Merge DO and BP
 
 ```{r}
-doDat <- seDO |> 
+doDat <- seDO |>
   #full_join(talBP, by = c("Site", "dateTime")) |>
   full_join(nasa_dat, by = c("Site", "dateTime"))
 doDat |> janitor::get_dupes(Site, dateTime)
 
-doDat <- doDat |> 
+doDat <- doDat |>
   left_join(selSites |> select(Site, lat, lon)) |>
   group_by(Site) |>
   mutate(solar.time = convert_UTC_to_solartime(dateTime, longitude = lon, time.type = "mean solar"),
@@ -475,15 +475,15 @@ doDat <- doDat |>
          DO.sat = calc_DO_sat(temp.water = temp.water, bp_mb, model = "garcia-benson"),
          DO.pctsat = 100 * (DO.obs/ DO.sat),
          WaterYear = calcWaterYear(dateTime),
-         PAR.calc = streamMetabolizer::calc_light(solar.time, lat, lon)) |> 
-  mutate(PAR.merge = coalesce(PAR.obs, PAR.calc)) |> 
-  select(-lat, -lon) |> 
-  ungroup() |> 
+         PAR.calc = streamMetabolizer::calc_light(solar.time, lat, lon)) |>
+  mutate(PAR.merge = coalesce(PAR.obs, PAR.calc)) |>
+  select(-lat, -lon) |>
+  ungroup() |>
   write_csv("~/Dropbox/AIMS/GP-Metabolism/Data/SE/SE_DO.csv")
 ```
 
 ```{r}
-doDat |> 
+doDat |>
   ggplot(aes(dateTime, PAR.obs)) +
   geom_line(color = "darkgoldenrod1") +
   ylab(expression(PAR~(mu*"mol m"^-2*"s"^-1))) +
@@ -493,7 +493,7 @@ doDat |>
         axis.text.x = element_text(angle = 45, hjust = 1))+
   facet_wrap(~Site, ncol = 2, scales = "free")
 
-doDat |> 
+doDat |>
   ggplot(aes(dateTime, PAR.merge)) +
   geom_line(color = "darkgoldenrod1") +
   ylab(expression(PAR~(mu*"mol m"^-2*"s"^-1))) +
@@ -505,7 +505,7 @@ doDat |>
 
 doDat |>
   ggplot(aes(dateTime, DO.pctsat)) +
-  geom_line(color = "#5d782e") + 
+  geom_line(color = "#5d782e") +
   ylab("DO (% Sat)") +
   theme_few() +
   scale_x_datetime(labels = date_format("%b '%y")) +
@@ -513,14 +513,14 @@ doDat |>
         axis.text.x = element_text(angle = 45, hjust = 1))+
   facet_wrap(~Site, ncol = 2, scales = "free")
 
-doDat |> 
-  filter(temp.water > 0) |> 
+doDat |>
+  filter(temp.water > 0) |>
   select(dateTime, Site, starts_with('DO')) |>
   gather(type, DO.value, starts_with('DO')) |>
   mutate(units = ifelse(type == 'DO.pctsat', 'DO\n(% sat)', 'DO\n(mg/L)')) |>
-  ggplot(aes(x = dateTime, y = DO.value, color = type)) + 
-  geom_point(size = 0.5, alpha = 0.1) + 
-  facet_grid(units ~ Site, scale = 'free') + 
+  ggplot(aes(x = dateTime, y = DO.value, color = type)) +
+  geom_point(size = 0.5, alpha = 0.1) +
+  facet_grid(units ~ Site, scale = 'free') +
   theme_few() +
   labs(x = "", y = "")+
   scale_color_manual(name = "variable",
@@ -543,12 +543,12 @@ doDat |>
 create_site_dygraph <- function(site_data, site_name) {
   # Sort by datetime
   site_data <- site_data %>% arrange(dateTime)
-  
+
   # Create multi-series xts object with DO and PAR
-  multi_xts <- xts::xts(data.frame(DO_obs = site_data$DO.obs, 
-                                   PAR_obs = site_data$PAR.obs), 
+  multi_xts <- xts::xts(data.frame(DO_obs = site_data$DO.obs,
+                                   PAR_obs = site_data$PAR.obs),
                         order.by = site_data$dateTime)
-  
+
   # Create the dygraph with dual y-axes
   dg <- dygraph(multi_xts, main = paste("DO and PAR -", site_name)) %>%
     dyAxis("y", label = "DO (mg/L)") %>%
@@ -557,12 +557,12 @@ create_site_dygraph <- function(site_data, site_name) {
     dySeries("DO_obs", axis = "y", color = "#0082c8", strokeWidth = 1.5) %>%
     dySeries("PAR_obs", axis = "y2", color = "#FFB90F", strokeWidth = 1.5) %>%
     dyRangeSelector(height = 30)
-  
+
   # Add styling
   dg <- dg %>%
     dyLegend(width = 400, show = "always") %>%
     dyOptions(drawGrid = TRUE, gridLineColor = "lightgray")
-  
+
   return(dg)
 }
 
@@ -591,8 +591,8 @@ for(site in sites) {
 ```{r}
 #dailyDOtest <- daily_summary(doDat)
 # Daily metrics
-dailyDO <- doDat |> 
-  #filter(wetQf != "Dry") |> 
+dailyDO <- doDat |>
+  #filter(wetQf != "Dry") |>
   mutate(Date = as_date(solar.time)) |>
   group_by(Site, Date) |>
   arrange(Date, .by_group = TRUE) |>
@@ -611,51 +611,51 @@ dailyDO <- doDat |>
     cvDO.pctsat = (sd(DO.pctsat, na.rm = T)/mean(DO.pctsat, na.rm = T))*100,
     sdDO.pctsat = sd(DO.pctsat, na.rm = T),
     totalDO = n()
-    ) |> 
-  mutate(DOSat.slope = (avgDO.pctsat - lag(avgDO.pctsat))) |> 
-  mutate(across(where(is.numeric), ~ ifelse(is.finite(.), ., NA))) |> 
-  mutate(across(where(is.numeric), ~ ifelse(if_any(everything(), is.na), NA, .))) |> 
-  mutate(across(minDO.obs:avgDO.pctsat, ~ ifelse(. == 0, NA, .))) |> 
+    ) |>
+  mutate(DOSat.slope = (avgDO.pctsat - lag(avgDO.pctsat))) |>
+  mutate(across(where(is.numeric), ~ ifelse(is.finite(.), ., NA))) |>
+  mutate(across(where(is.numeric), ~ ifelse(if_any(everything(), is.na), NA, .))) |>
+  mutate(across(minDO.obs:avgDO.pctsat, ~ ifelse(. == 0, NA, .))) |>
   mutate(DO.amp = maxDO.obs - minDO.obs,
          DOpctsat.amp = maxDO.pctsat - minDO.pctsat,
          probHyp = DO.hyp / totalDO,
-         probHypSat = DOSat.hyp / totalDO) |> 
+         probHypSat = DOSat.hyp / totalDO) |>
   mutate(dDOpctsat.amp = DOpctsat.amp - lag(DOpctsat.amp),
-         dMinDO.pctsat = minDO.pctsat - lag(minDO.pctsat)) |> 
-  ungroup() |> 
-  group_by(Site) |> 
+         dMinDO.pctsat = minDO.pctsat - lag(minDO.pctsat)) |>
+  ungroup() |>
+  group_by(Site) |>
   mutate(
-         DOSat.exc = calc_exceedance_prob(avgDO.pctsat)) |> 
+         DOSat.exc = calc_exceedance_prob(avgDO.pctsat)) |>
   ungroup()
 #nighttime hypoxia ratio
-nightHypRat <- doDat |> 
-  #filter(wetQf != "Dry") |> 
-  mutate(across(c("DO.obs", "DO.pctsat", "DO.sat"), ~ ifelse(. == 0, NA, .))) |> 
-  select(Site, dateTime, solar.time, DO.obs, DO.pctsat, DO.sat, isDaytime) |> 
+nightHypRat <- doDat |>
+  #filter(wetQf != "Dry") |>
+  mutate(across(c("DO.obs", "DO.pctsat", "DO.sat"), ~ ifelse(. == 0, NA, .))) |>
+  select(Site, dateTime, solar.time, DO.obs, DO.pctsat, DO.sat, isDaytime) |>
   mutate(Date = as_date(solar.time)) |>
-  group_by(Date, Site, isDaytime) |> 
+  group_by(Date, Site, isDaytime) |>
   summarise(DO.hyp.obs = sum(DO.obs <= 2, na.rm = TRUE),
-            DO.hyp.sat = sum(DO.pctsat <= 50, na.rm = TRUE), .groups = 'drop') |> 
-  ungroup() |> 
-  pivot_wider(names_from = isDaytime, 
-              values_from = c(DO.hyp.obs, DO.hyp.sat), 
-              names_prefix = "DO_hyp_", 
-              names_sep = "_") |> 
-  rename(DayHyp_obs = DO.hyp.obs_DO_hyp_TRUE, 
+            DO.hyp.sat = sum(DO.pctsat <= 50, na.rm = TRUE), .groups = 'drop') |>
+  ungroup() |>
+  pivot_wider(names_from = isDaytime,
+              values_from = c(DO.hyp.obs, DO.hyp.sat),
+              names_prefix = "DO_hyp_",
+              names_sep = "_") |>
+  rename(DayHyp_obs = DO.hyp.obs_DO_hyp_TRUE,
          NightHyp_obs = DO.hyp.obs_DO_hyp_FALSE,
-         DayHyp_sat = DO.hyp.sat_DO_hyp_TRUE, 
-         NightHyp_sat = DO.hyp.sat_DO_hyp_FALSE) |> 
+         DayHyp_sat = DO.hyp.sat_DO_hyp_TRUE,
+         NightHyp_sat = DO.hyp.sat_DO_hyp_FALSE) |>
   mutate(NHR_obs = NightHyp_obs / DayHyp_obs,
-         NHR_sat = NightHyp_sat / DayHyp_sat) |> 
-  mutate(across(where(is.numeric), ~ ifelse(is.finite(.), ., NA))) |> 
+         NHR_sat = NightHyp_sat / DayHyp_sat) |>
+  mutate(across(where(is.numeric), ~ ifelse(is.finite(.), ., NA))) |>
   select(Date, Site, NHR_obs, NHR_sat)
 
 
 # Calculate probabilities for daytime
-dayHypProb <- doDat |> 
-  #filter(wetQf != "Dry") |> 
-  mutate(across(c("DO.obs", "DO.pctsat", "DO.sat"), ~ ifelse(. == 0, NA, .))) |> 
-  select(Site, dateTime, solar.time, DO.obs, DO.pctsat, DO.sat, isDaytime) |> 
+dayHypProb <- doDat |>
+  #filter(wetQf != "Dry") |>
+  mutate(across(c("DO.obs", "DO.pctsat", "DO.sat"), ~ ifelse(. == 0, NA, .))) |>
+  select(Site, dateTime, solar.time, DO.obs, DO.pctsat, DO.sat, isDaytime) |>
   mutate(Date = as_date(solar.time)) |>
   filter(isDaytime) |>
   group_by(Site, Date) |>
@@ -663,14 +663,14 @@ dayHypProb <- doDat |>
     dayProbConc = mean(DO.obs < 2, na.rm = TRUE),
     dayProbSat = mean(DO.pctsat < 50, na.rm = TRUE),
     .groups = 'drop'
-  ) |> 
+  ) |>
   ungroup()
 
 # Calculate probabilities for nighttime
 nightHypProb <- doDat |>
-  #filter(wetQf != "Dry") |> 
-  mutate(across(c("DO.obs", "DO.pctsat", "DO.sat"), ~ ifelse(. == 0, NA, .))) |> 
-  select(Site, dateTime, solar.time, DO.obs, DO.pctsat, DO.sat, isDaytime) |> 
+  #filter(wetQf != "Dry") |>
+  mutate(across(c("DO.obs", "DO.pctsat", "DO.sat"), ~ ifelse(. == 0, NA, .))) |>
+  select(Site, dateTime, solar.time, DO.obs, DO.pctsat, DO.sat, isDaytime) |>
   mutate(Date = as_date(solar.time)) |>
   filter(!isDaytime) |>
   group_by(Site, Date) |>
@@ -678,22 +678,22 @@ nightHypProb <- doDat |>
     nightProbConc = mean(DO.obs < 2, na.rm = TRUE),
     nightProbSat = mean(DO.pctsat < 50, na.rm = TRUE),
     .groups = 'drop'
-  ) |> 
+  ) |>
   ungroup()
 
 # Join the daytime and nighttime probabilities
 nightHypRat <- dayHypProb |>
-  inner_join(nightHypProb, by = c("Site", "Date")) |> 
+  inner_join(nightHypProb, by = c("Site", "Date")) |>
   mutate(NHR_obs = nightProbConc/dayProbConc,
-         NHR_sat = nightProbSat/dayProbSat) |> 
+         NHR_sat = nightProbSat/dayProbSat) |>
   mutate(across(where(is.numeric), ~ ifelse(is.finite(.), ., NA)))
 
 
 
 #Merge DO Metrics
-doMetrics <- dailyDO |> 
-  full_join(nightHypRat) 
-doMetrics |> 
+doMetrics <- dailyDO |>
+  full_join(nightHypRat)
+doMetrics |>
   write_csv(here("Data/seDO_metrics.csv"))
 ```
 
@@ -702,24 +702,24 @@ doMetrics |>
 ## PPT
 
 ```{r}
-dailyPPT <- nasa_dat |> 
-  mutate(Date = as_date(dateTime)) |> 
-  group_by(Site, Date) |> 
+dailyPPT <- nasa_dat |>
+  mutate(Date = as_date(dateTime)) |>
+  group_by(Site, Date) |>
   summarise(PPT_1d = sum(PPT_mm, na.rm = TRUE), .groups = "drop")
 ```
 
 ## STICs
 
 ```{r}
-sePT <- list.files(here("Data/SE/PT"), pattern = "\\.csv$", full.names = TRUE, recursive = TRUE) |> 
+sePT <- list.files(here("Data/SE/PT"), pattern = "\\.csv$", full.names = TRUE, recursive = TRUE) |>
   # Exclude anything in an /Old/ directory
-  (\(x) x[!grepl("/Old/", x)])() |> 
-  lapply(read_csv) |> 
-  bind_rows() |> 
-  filter(!is.na(sublocation)) |> 
-  filter(sublocation == "SW") |> 
-  rename(dateTime = datetime) |> 
-  filter(!QAQC %in% c("E", "T", "Z", "ZD")) |> 
+  (\(x) x[!grepl("/Old/", x)])() |>
+  lapply(read_csv) |>
+  bind_rows() |>
+  filter(!is.na(sublocation)) |>
+  filter(sublocation == "SW") |>
+  rename(dateTime = datetime) |>
+  filter(!QAQC %in% c("E", "T", "Z", "ZD")) |>
   mutate(
     watershed = case_when(
       startsWith(siteId, "P") ~ "PRF",
@@ -728,94 +728,94 @@ sePT <- list.files(here("Data/SE/PT"), pattern = "\\.csv$", full.names = TRUE, r
       TRUE ~ NA_character_
     ))
 
-# sePT <- list.files(here("Data/SE/PT"), full.names = T) |> 
-#   lapply(read_csv) |> 
-#   bind_rows() |> 
-#   rename(dateTime = datetime) |> 
-#   filter(!QAQC %in% c("E", "T", "Z", "ZD")) |> 
-#   filter(!(siteId == "TLM01" & sublocation == "SW")) |> 
-#   filter(sublocation == "SW") |> 
-#   select(siteId, dateTime, sublocation, waterDepth_m, wetdry) |> 
-#   bind_rows(talPT) |> 
-#   filter(!(siteId == "WHM01" & sublocation == "SW" & 
-#              dateTime %in% as_datetime(c("2022-09-20 08:30:00", "2023-06-17 08:45:00")))) |> 
+# sePT <- list.files(here("Data/SE/PT"), full.names = T) |>
+#   lapply(read_csv) |>
+#   bind_rows() |>
+#   rename(dateTime = datetime) |>
+#   filter(!QAQC %in% c("E", "T", "Z", "ZD")) |>
+#   filter(!(siteId == "TLM01" & sublocation == "SW")) |>
+#   filter(sublocation == "SW") |>
+#   select(siteId, dateTime, sublocation, waterDepth_m, wetdry) |>
+#   bind_rows(talPT) |>
+#   filter(!(siteId == "WHM01" & sublocation == "SW" &
+#              dateTime %in% as_datetime(c("2022-09-20 08:30:00", "2023-06-17 08:45:00")))) |>
 #   group_by(siteId) |>
 #   complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
 #   arrange(dateTime) |>
 #   mutate(across(where(is.numeric), ~ na.approx(.x, na.rm = F, maxgap = 10))) |>
 #   filter(minute(dateTime) %% 15 == 0)
 
-ptSTICs <- sePT |> 
-  ungroup() |> 
-  rename(SuperSensor = wetdry) |> 
+ptSTICs <- sePT |>
+  ungroup() |>
+  rename(SuperSensor = wetdry) |>
   mutate(
          SuperSensor = case_when(
     SuperSensor %in% c("dry", "0") ~ 0,
     SuperSensor %in% c("wet", "1") ~ 1,
-    TRUE ~ NA_real_)) |> 
+    TRUE ~ NA_real_)) |>
   select(dateTime, siteId, watershed, SuperSensor)
 
 
 
 
-stics <- list.files(here("Data/SE/STICs"), pattern = "\\.csv$", full.names = TRUE, recursive = TRUE) |> 
-  (\(x) x[!grepl("/Old/", x)])() |> 
+stics <- list.files(here("Data/SE/STICs"), pattern = "\\.csv$", full.names = TRUE, recursive = TRUE) |>
+  (\(x) x[!grepl("/Old/", x)])() |>
   lapply(\(file) {
     read_csv(file, col_types = cols(.default = col_character()))
-  }) |> 
-  bind_rows() |> 
-  select(-project, -rType, -SN, -rep) |> 
-  rename(dateTime = datetime) |> 
+  }) |>
+  bind_rows() |>
+  select(-project, -rType, -SN, -rep) |>
+  rename(dateTime = datetime) |>
   filter(
     siteId %in% seSites$siteId,
     !((grepl("D", QAQC) | qual_rating == "poor") & !siteId %in% c("WHM08", "WHM09"))
-  ) |> 
+  ) |>
   mutate(dateTime = ymd_hms(dateTime),
          wetdry = case_when(
     wetdry %in% c("dry", "0") ~ 0,
     wetdry %in% c("wet", "1") ~ 1,
     TRUE ~ NA_real_))
-  
 
-stics <- stics |> 
-  full_join(ptSTICs, by = c("siteId", "dateTime")) |> 
-  mutate(wetdry = coalesce(wetdry, SuperSensor)) |> 
-  select(-SuperSensor) |> 
-  group_by(siteId) |> 
-  complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |> 
-  arrange(dateTime) |> 
+
+stics <- stics |>
+  full_join(ptSTICs, by = c("siteId", "dateTime")) |>
+  mutate(wetdry = coalesce(wetdry, SuperSensor)) |>
+  select(-SuperSensor) |>
+  group_by(siteId) |>
+  complete(dateTime = seq(floor_date(min(dateTime), "15 min"), floor_date(max(dateTime), "15 min"), by = "15 min")) |>
+  arrange(dateTime) |>
   mutate(watershed = case_when(
     startsWith(siteId, "W") ~ "WHR",
     startsWith(siteId, "P") ~ "PRF",
     startsWith(siteId, "T") ~ "TAL",
-    TRUE ~ NA_character_  
-  )) |> 
+    TRUE ~ NA_character_
+  )) |>
   ungroup()
 
 dailyPercWet <- stics |>
-  mutate(Date = as.Date(dateTime)) |> 
-  group_by(watershed, Date) |>                                
+  mutate(Date = as.Date(dateTime)) |>
+  group_by(watershed, Date) |>
   summarize(
     PercWet_1d = sum(wetdry == 1, na.rm = TRUE) / sum(!is.na(wetdry)),
     n_stics = n_distinct(siteId[!is.na(wetdry)]),
     tot_stics = n_distinct(siteId),  # ← counted from all sites present on that day in this watershed
     pct_coverage = n_stics / tot_stics,
     .groups = "drop"
-  ) |> 
-  ungroup() |> 
-  group_by(watershed) |> 
-  mutate(dPercWet_1d = PercWet_1d - lag(PercWet_1d, default = NA)) |> 
+  ) |>
+  ungroup() |>
+  group_by(watershed) |>
+  mutate(dPercWet_1d = PercWet_1d - lag(PercWet_1d, default = NA)) |>
   ungroup()
 # date_ranges <- data.frame(
 #   Site = c("KNZ", "TAL", "GBJ", "PRF", "YMR"),
 #   start_date = as.Date(c("2022-06-22", "2023-02-01", "2022-04-22", "2023-03-09", "2022-03-25")),
 #   end_date = as.Date(c("2022-09-01", "2023-12-31", "2022-09-07", "2023-06-12", "2022-08-04"))
 # )
-# 
-# t <- dailyPercWet |> 
+#
+# t <- dailyPercWet |>
 #   left_join(date_ranges, by = "Site") %>%
 #   filter(Date >= start_date & Date <= end_date) %>%
-#   select(-start_date, -end_date) |> 
+#   select(-start_date, -end_date) |>
 #   filter(Site == "TAL")
 
 dailyPercWet |>
@@ -824,7 +824,7 @@ dailyPercWet |>
   theme_few() +
     theme(axis.title.x = element_blank(),
         axis.text.x = element_text(angle = 45, hjust = 1))+
-  facet_wrap(~watershed, scales = "free", ncol = 1) 
+  facet_wrap(~watershed, scales = "free", ncol = 1)
 
 dailyPercWet |>
   ggplot(aes(Date, dPercWet_1d)) +
@@ -841,7 +841,7 @@ dailyPercWet |>
   theme_few() +
     theme(axis.title.x = element_blank(),
         axis.text.x = element_text(angle = 45, hjust = 1))+
-  facet_wrap(~watershed, scales = "free", ncol = 1) 
+  facet_wrap(~watershed, scales = "free", ncol = 1)
 ```
 
 # StreamDAG
@@ -858,7 +858,7 @@ daily_presAbs <- stics |>
   filter(!is.na(siteId)) |>
   group_by(watershed, siteId, date) |>
   summarise(wetdry = calc_mode(wetdry), .groups = "drop") |>
-  split(~watershed, drop = T) |> 
+  split(~watershed, drop = T) |>
   lapply(\(df) {
     df |>
       select(date, watershed, siteId, wetdry) |>
@@ -875,7 +875,7 @@ write_csv(sePresAbs, here("Data/STICs/SE_DailyPresAbs.csv"))
 # daily_presAbs_clean <- map(daily_presAbs, stics_not_na)
 # doParallel::registerDoParallel(cores = nCores)
 # daily_presAbs_filled <- map(daily_presAbs_clean, STIC.RFimpute_parallel)
-# 
+#
 # # Trim and rebuild aimsNets based on daily_presAbs_filled
 # aimsNets <- imap(aimsNets, \(net, wshed) {
 #   keep_nodes <- names(daily_presAbs_clean[[wshed]])[-1]
@@ -907,7 +907,7 @@ window_sizes <- c(7, 14, 30, 60)
 
 # List of variables to compute rolling means for
 vars <- list(
-  Q_1d = "Q", 
+  Q_1d = "Q",
   PPT_1d = "PPT",
   Depth_1d = "Depth",
   headGradient_1d = "headGradient"
@@ -916,14 +916,14 @@ vars <- list(
 # Generate rolling means for each variable and window size
 for (var in names(vars)) {
   prefix <- vars[[var]]  # Get the appropriate prefix for the variable
-  dailyDat[, (paste0(prefix, "_", window_sizes, "d")) := 
+  dailyDat[, (paste0(prefix, "_", window_sizes, "d")) :=
               lapply(window_sizes, function(w) frollmean(get(var), n = w, align = "right", na.rm = TRUE)),
            by = Site]
 }
 
 # Gather the rolling mean data into a long format
 rollingCols <- grep("_(\\d+d)$", names(dailyDat), value = TRUE)  # Select columns like Q_7d, Depth_7d, etc.
-longDat <- melt(dailyDat, id.vars = c("Site", "Date"), measure.vars = rollingCols, 
+longDat <- melt(dailyDat, id.vars = c("Site", "Date"), measure.vars = rollingCols,
                 variable.name = "Variable", value.name = "Value")
 
 # Extract the variable type (e.g., Q, Depth, etc.) and rolling window size (e.g., 7d, 14d)
@@ -932,19 +932,19 @@ longDat[, c("VariableType", "Window") := tstrsplit(Variable, "_", fixed = TRUE)]
 # List to store plots
 plots <- list()
 
-longDat <- longDat |> 
-  group_by(Site, VariableType, Window) |> 
-  complete(Date = seq(min(Date, na.rm = TRUE), max(Date, na.rm = TRUE), by = "1 day")) |> 
+longDat <- longDat |>
+  group_by(Site, VariableType, Window) |>
+  complete(Date = seq(min(Date, na.rm = TRUE), max(Date, na.rm = TRUE), by = "1 day")) |>
   ungroup()
 
 # Create separate plots for each VariableType
 unique_vars <- unique(longDat$VariableType)
 
 for (var in unique_vars) {
-  p <- longDat |> 
+  p <- longDat |>
     filter(VariableType == var) |>  # Use `filter()` instead of `[ ]`
     ggplot(aes(x = Date, y = Value, color = Window, group = Window)) +
-    geom_line(linewidth = 0.8, linetype = "dashed", na.rm = T) +  
+    geom_line(linewidth = 0.8, linetype = "dashed", na.rm = T) +
     scale_color_manual(
       values = c("1d" = "grey", "7d" = "blue", "14d" = "green", "30d" = "orange", "60d" = "red"),
       name = "Rolling Window"
@@ -978,14 +978,14 @@ for (var in unique_vars) {
     ungroup() |>  # Ungroup to return to a regular data frame
   filter(Window == "1d")
   # Create the plot
-  p <- centered_scaled_data |> 
+  p <- centered_scaled_data |>
     ggplot(aes(x = Date, y = Value, color = Site, group = Site)) +
-    geom_point(na.rm = TRUE) +  
+    geom_point(na.rm = TRUE) +
     labs(x = "Date", y = paste("Centered & Scaled", var)) +  # Update y-axis label
     theme_few() +
     theme(legend.position = "bottom",
           legend.title = element_text(size = 12),
-          legend.text = element_text(size = 10)) 
+          legend.text = element_text(size = 10))
   # Store the plot
   plots[[var]] <- p
 }
@@ -1022,10 +1022,10 @@ dailyDat |>
 
 ```{r}
 # remove rows without DO Metrics and save to csv
-dailyDat <- dailyDat |> 
-  #drop_na(avgDO.pctsat) |> 
-  #select(-n_stics, -tot_stics, -pct_coverage) |> 
+dailyDat <- dailyDat |>
+  #drop_na(avgDO.pctsat) |>
+  #select(-n_stics, -tot_stics, -pct_coverage) |>
   write_csv(here("Data/SE_dailyData.csv"))
 ```
 
-# 
+#

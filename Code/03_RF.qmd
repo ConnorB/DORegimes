@@ -13,34 +13,125 @@ library(furrr)
 library(here)
 library(ranger)
 library(tidymodels)
+library(scico)
 
 fs::dir_ls(
   path = here("Code", "Functions"),
-  type = "file",
+  type = "file"
 ) |>
   walk(source)
+
+# Sentence case for this document's plot labels, preserving acronyms.
+var_names[] <- str_to_sentence(var_names) |>
+  str_replace_all("(?i)\\b(asdn|ppt|et)\\b", str_to_upper)
+pred_label <- function(x) coalesce(unname(var_names[x]), x)
 ```
 
 ```{r}
 #| label: Set Theme
 
+# Prefer static STIX faces; the macOS variable font renders bold as regular.
+systemfonts::add_fonts(
+  file.path(
+    path.expand("~/Library/Fonts"),
+    paste0("STIXTwoText-", c("Regular", "Bold", "Italic", "BoldItalic"), ".otf")
+  )
+)
+
 theme_set(
-  theme_bw(base_size = 7, base_family = "Helvetica") +
+  theme_bw(base_size = 7, base_family = "STIX Two Text") +
     theme(
       text = element_text(size = 7),
       axis.title = element_text(size = 9, face = "bold"),
-      axis.text = element_text(size = 7),
+      axis.text = element_text(size = 7, colour = "#333333"),
       legend.title = element_text(size = 7),
       legend.text = element_text(size = 6.5),
       plot.title = element_text(size = 9, face = "bold", hjust = 0.5),
       plot.tag = element_text(size = 9, face = "bold"),
       strip.text = element_text(size = 7, face = "bold"),
       legend.position = "bottom",
+      panel.grid = element_blank(),
       strip.background = element_blank()
     )
 )
-update_geom_defaults("text", list(family = "Helvetica"))
-update_theme(geom = element_geom(family = "Helvetica"))
+update_geom_defaults("text", list(family = "STIX Two Text"))
+update_theme(geom = element_geom(family = "STIX Two Text"))
+
+theme_lno <- function(
+  base_size = 20,
+  base_family = "STIX Two Text",
+  map = FALSE,
+  # axis and plot titles; L&O wants axis numbers smaller than the axis titles
+  title_size = base_size
+) {
+  update_geom_defaults("text", list(family = base_family))
+  update_geom_defaults(ggrepel::GeomTextRepel, list(family = base_family))
+
+  theme_classic(base_size = base_size, base_family = base_family) +
+    theme(
+      geom = element_geom(family = base_family),
+      text = element_text(colour = "black"),
+      axis.title = element_text(size = title_size, face = "bold"),
+      axis.text = element_text(size = base_size, colour = "#333333"),
+      # fixed axis line width and tick length, so axes match across figures
+      # whatever the text size (values = the old 8.5 pt defaults)
+      axis.line = element_line(colour = "black", linewidth = 0.255),
+      axis.ticks = element_line(colour = "black", linewidth = 0.255),
+      axis.ticks.length = unit(2.125, "pt"),
+      panel.grid = element_blank(),
+      panel.background = element_rect(fill = "white", colour = NA),
+      plot.background = element_rect(fill = "white", colour = NA),
+      plot.title = element_text(
+        size = title_size,
+        hjust = 0.5,
+        face = "bold"
+      ),
+      plot.tag = element_text(size = base_size, face = "bold"),
+      strip.background = element_blank(),
+      strip.text = element_text(size = base_size, face = "bold"),
+      legend.position = "bottom",
+      legend.text = element_text(size = base_size),
+      legend.title = element_text(size = base_size),
+      legend.background = element_rect(fill = "white", colour = NA),
+      legend.key = element_rect(fill = "white", colour = NA)
+    ) +
+    if (map) {
+      theme(
+        axis.line = element_blank(),
+        panel.border = element_rect(
+          colour = "black",
+          fill = NA,
+          linewidth = 0.4
+        )
+      )
+    } else {
+      theme()
+    }
+}
+
+theme_set(theme_lno(base_size = 7))
+
+# L&O requires colour figures in CMYK. ragg writes RGB TIFFs, so convert the
+# saved file in place with Code/to_cmyk.py (Pillow/LittleCMS, Coated FOGRA39,
+# relative colorimetric + black point compensation: keeps colours closest to
+# the RGB original; keeps the dpi tag; LZW)
+to_cmyk <- function(path) {
+  # Homebrew's python3 has Pillow; macOS's /usr/bin/python3 does not, and an R
+  # session started from the Dock may find that one first on its PATH
+  python <- if (file.exists("/opt/homebrew/bin/python3")) {
+    "/opt/homebrew/bin/python3"
+  } else {
+    Sys.which("python3")
+  }
+  status <- system2(
+    python,
+    c(shQuote(here("Code/to_cmyk.py")), shQuote(path))
+  )
+  if (status != 0) {
+    stop("CMYK conversion failed for ", path)
+  }
+  invisible(path)
+}
 ```
 
 # Load RF Data
@@ -50,10 +141,9 @@ site_meta <- read_csv(here("Data/site_meta.csv")) |>
   arrange(lon) |>
   mutate(
     Site = fct_reorder(Site, lon),
-    name = fct_reorder(name, lon),
-    kg_name = fct_reorder(kg_name, lon)
+    name = fct_reorder(name, lon)
   ) |>
-  relocate(Site, name, kg_name)
+  relocate(Site, name)
 
 # These are per-row, inverse-frequency case weights with a mean of 1. You
 # must build the weights with importance_weights() before recipe() reads
@@ -66,7 +156,7 @@ rf_data <- read_csv(here("Data/best_lags_rf_data.csv")) |>
   add_count(Cluster, name = "n_cls") |>
   mutate(case_wts = importance_weights(n() / (n_distinct(Cluster) * n_cls))) |>
   select(-n_cls) |>
-  relocate(Site, name, kg_name, Date, Cluster, case_wts)
+  relocate(Site, name, Date, Cluster, case_wts)
 
 count(rf_data, Cluster, case_wts)
 
@@ -135,7 +225,7 @@ ggplot(fold_long, aes(x = Date, y = fct_rev(fold), color = role)) +
   geom_point(shape = 15, size = 1.2) +
   facet_wrap(~Site) +
   scale_color_manual(values = c(Training = "#85898A", Testing = "#0051BA")) +
-  labs(x = NULL, y = NULL, color = NULL, title = "Blocked CV by Site")
+  labs(x = NULL, y = NULL, color = NULL, title = "Blocked CV by site")
 
 ggsave(
   filename = "blocked_cv_by_site.png",
@@ -147,7 +237,7 @@ ggsave(
   dpi = 600
 )
 
-split_density_plot(fold_long, "Blocked CV by Site", fold_col = "fold")
+split_density_plot(fold_long, "Blocked CV by site", fold_col = "fold")
 ggsave(
   filename = "blocked_cv_by_site_dens.png",
   path = here("Figs/Supplement/"),
@@ -343,7 +433,7 @@ ggplot(nested_fold_long, aes(x = Date, y = fct_rev(split), color = role)) +
   facet_wrap(~Site) +
   scale_color_manual(values = nested_role_colors) +
   guides(color = guide_legend(override.aes = list(size = 5))) +
-  labs(x = NULL, y = NULL, color = NULL, title = "Nested CV by Site") +
+  labs(x = NULL, y = NULL, color = NULL, title = "Nested CV by site") +
   theme(axis.text.y = element_text(size = 12))
 
 ggsave(
@@ -358,7 +448,7 @@ ggsave(
 
 split_density_plot(
   nested_fold_long,
-  "Nested CV by Site",
+  "Nested CV by site",
   fold_col = "split",
   values = nested_role_colors
 )
@@ -512,9 +602,12 @@ blocked_nested_conf_mat <- blocked_nested_preds |>
   mutate(recall = n / sum(n)) |>
   ungroup() |>
   mutate(
-    label = paste0("(", round(precision, 2), " / ", round(recall, 2), ")")
-  ) |>
-  mutate(label = if_else(Prediction == Reference, label, NA_character_))
+    label = if_else(
+      Prediction == Reference,
+      sprintf("%d\n(%.2f / %.2f)", n, precision, recall),
+      as.character(n)
+    )
+  )
 
 state_labels <- c(
   "Oxygenated",
@@ -529,29 +622,21 @@ blocked_nested_conf_mat_plt <- ggplot(blocked_nested_conf_mat) +
     direction = 1,
     guide = guide_colorbar(
       title.position = "top",
-      title.hjust = 0.5,
-      barwidth = unit(5, "cm"),
-      barheight = unit(0.3, "cm")
+      title.hjust = 0.5
     )
   ) +
   geom_text(
     aes(
       x = Reference,
       y = Prediction,
-      label = n,
-      color = Prediction == Reference
+      label = label,
+      color = freq.Perc > 0.5
     ),
     size = 3
   ) +
   scale_color_manual(
     values = c("TRUE" = "black", "FALSE" = "white"),
     guide = "none"
-  ) +
-  geom_text(
-    aes(x = Reference, y = Prediction + 0.2, label = label),
-    color = "black",
-    size = 2.3,
-    na.rm = TRUE
   ) +
   scale_y_continuous(
     trans = "reverse",
@@ -566,9 +651,9 @@ blocked_nested_conf_mat_plt <- ggplot(blocked_nested_conf_mat) +
     labels = state_labels
   ) +
   labs(
-    fill = "Fraction Predicted",
-    x = "Actual State",
-    y = "Predicted State"
+    fill = "Fraction predicted",
+    x = "Actual state",
+    y = "Predicted state"
   ) +
   theme(
     panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
@@ -576,8 +661,12 @@ blocked_nested_conf_mat_plt <- ggplot(blocked_nested_conf_mat) +
     legend.position = "bottom",
     legend.key.width = unit(1.5, "cm"),
     legend.key.height = unit(0.3, "cm"),
-    legend.title = element_text(vjust = 1, family = "Helvetica"),
-    axis.text.y = element_text(angle = 90, hjust = 0.5, family = "Helvetica")
+    legend.title = element_text(vjust = 1, family = "STIX Two Text"),
+    axis.text.y = element_text(
+      angle = 90,
+      hjust = 0.5,
+      family = "STIX Two Text"
+    )
   )
 
 blocked_nested_conf_mat_plt
@@ -622,9 +711,12 @@ conf_mat_resamp <- blocked_nested_preds |>
   mutate(recall = Freq / sum(Freq)) |>
   ungroup() |>
   mutate(
-    label = paste0("(", round(precision, 2), " / ", round(recall, 2), ")")
-  ) |>
-  mutate(label = if_else(Prediction == Reference, label, NA_character_))
+    label = if_else(
+      Prediction == Reference,
+      sprintf("%.1f\n(%.2f / %.2f)", Freq, precision, recall),
+      sprintf("%.1f", Freq)
+    )
+  )
 
 state_labels <- c(
   "Oxygenated",
@@ -639,20 +731,14 @@ conf_mat_resamp_plt <- ggplot(conf_mat_resamp) +
     aes(
       x = Reference,
       y = Prediction,
-      label = round(Freq, 1),
-      color = Prediction == Reference
+      label = label,
+      color = freq.Perc > 0.5
     ),
-    size = 8
+    size = 3
   ) +
   scale_color_manual(
     values = c("TRUE" = "black", "FALSE" = "white"),
     guide = "none"
-  ) +
-  geom_text(
-    aes(x = Reference, y = Prediction + 0.2, label = label),
-    color = "black",
-    size = 6,
-    na.rm = TRUE
   ) +
   scale_y_continuous(
     trans = "reverse",
@@ -667,9 +753,9 @@ conf_mat_resamp_plt <- ggplot(conf_mat_resamp) +
     labels = state_labels
   ) +
   labs(
-    fill = "Fraction Predicted",
-    x = "Actual",
-    y = "Predicted"
+    fill = "Fraction predicted",
+    x = "Actual state",
+    y = "Predicted state"
   ) +
   theme(
     panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
@@ -752,7 +838,8 @@ rf_fit |>
   mutate(Predictor = fct_reorder(Predictor, Importance)) |>
   ggplot(aes(x = Importance, y = Predictor)) +
   geom_col(fill = "#0051BA") +
-  labs(x = "Permutation importance", y = NULL, title = "RF Variable Importance")
+  scale_y_discrete(labels = pred_label) +
+  labs(x = "Permutation importance", y = NULL, title = "RF variable importance")
 
 ggsave(
   filename = "rf_variable_importance.png",
@@ -790,7 +877,7 @@ shap_engine <- extract_fit_engine(rf_fit)
 rf_prep <- prep(rf_recipe, training = rf_data)
 
 rf_baked <- bake(rf_prep, new_data = rf_data) |>
-  bind_cols(rf_data |> select(Site, name, kg_name, Date))
+  bind_cols(rf_data |> select(Site, name, Date))
 
 # Verify the equivalence, rather than assume it. This test fails loudly
 # if the recipe ever gains a step that changes the data. ale_1d() below
@@ -850,9 +937,6 @@ ale_breaks <- map(set_names(selected_predictors), function(v) {
     unique()
 })
 
-# Plot labels. var_names comes from Code/Functions/var_names.R.
-pred_label <- function(x) coalesce(unname(var_names[x]), x)
-
 state_label <- c("1" = "State 1", "2" = "State 2", "3" = "State 3")
 
 # One color for each DO state, and one color for each site.
@@ -861,29 +945,28 @@ state_label <- c("1" = "State 1", "2" = "State 2", "3" = "State 3")
 # State label, not the Cluster level, so state_colors carries the same
 # 3 colors under the label names.
 #
-# kg_name holds one value for each site, so the site colors of
+# name holds one value for each site, so the site colors of
 # site_meta transfer to it directly.
-cluster_colors <- c("1" = "#0072B2", "2" = "#009E73", "3" = "#E69F00")
+# cluster_colors <- c("1" = "#0072B2", "2" = "#009E73", "3" = "#E69F00")
+cluster_colors <- c("1" = "#0077BB", "2" = "#009988", "3" = "#EE7733")
 
 state_colors <- set_names(cluster_colors, state_label[names(cluster_colors)])
 
-site_colors <- set_names(site_meta$color, as.character(site_meta$Site))
+site_colors <- set_names(site_meta$color, as.character(site_meta$name))
 
-kg_colors <- set_names(site_meta$color, as.character(site_meta$kg_name))
-
-# name holds a 2-letter ecoregion prefix for each site (ND, GP, EF), ahead
+# name holds a 2-letter region prefix for each site (MW, GP, SF), ahead
 # of a per-site number. region_label spells out that prefix, so the SHAP
 # ecoregion figure below reads a level from the existing name column and
 # not a second, hand-kept list of site codes.
 region_label <- c(
-  ND = "North American Deserts",
+  MW = "Mountain West",
   GP = "Great Plains",
-  EF = "Eastern Temperate Forest"
+  SF = "Southeastern Forests"
 )
 
 stopifnot(
   setequal(names(state_colors), state_label),
-  n_distinct(site_meta$kg_name) == nrow(site_meta),
+  n_distinct(site_meta$name) == nrow(site_meta),
   all(str_sub(site_meta$name, 1, 2) %in% names(region_label))
 )
 ```
@@ -916,7 +999,7 @@ ggplot(ale_point, aes(x = x, y = ale, color = State)) +
   labs(
     x = "Driver value",
     y = "Accumulated local effect",
-    title = "ALE Curves"
+    title = "ALE curves"
   )
 
 ggsave(
@@ -1391,7 +1474,7 @@ if (boot_conf_pooled) {
     mutate(fold = "pooled")
 }
 
-conf_unit <- if (boot_conf_pooled) "Replicates" else "Outer Folds"
+conf_unit <- if (boot_conf_pooled) "replicates" else "outer folds"
 
 # An outer fold with no test rows returns 9 zero counts, and conf_mat()
 # reports nothing for it. Under a sum those zeros changed no result.
@@ -1425,9 +1508,12 @@ boot_conf_mat <- boot_conf_folds |>
   mutate(recall = n / sum(n)) |>
   ungroup() |>
   mutate(
-    label = paste0("(", round(precision, 2), " / ", round(recall, 2), ")")
-  ) |>
-  mutate(label = if_else(Prediction == Reference, label, NA_character_))
+    label = if_else(
+      Prediction == Reference,
+      sprintf("%.1f\n(%.2f / %.2f)", n, precision, recall),
+      sprintf("%.1f", n)
+    )
+  )
 
 boot_conf_mat_plt <- ggplot(boot_conf_mat) +
   geom_tile(aes(x = Reference, y = Prediction, fill = freq.Perc)) +
@@ -1436,38 +1522,32 @@ boot_conf_mat_plt <- ggplot(boot_conf_mat) +
     aes(
       x = Reference,
       y = Prediction,
-      label = round(n, 1),
-      color = Prediction == Reference
+      label = label,
+      color = freq.Perc > 0.5
     ),
-    size = 8
+    size = 3
   ) +
   scale_color_manual(
     values = c("TRUE" = "black", "FALSE" = "white"),
     guide = "none"
   ) +
-  geom_text(
-    aes(x = Reference, y = Prediction + 0.2, label = label),
-    color = "black",
-    size = 6,
-    na.rm = TRUE
-  ) +
   scale_y_continuous(
     trans = "reverse",
     expand = c(0, 0),
     breaks = 1:3,
-    labels = paste("State", 1:3)
+    labels = state_labels
   ) +
   scale_x_continuous(
     position = "top",
     expand = c(0, 0),
     breaks = 1:3,
-    labels = paste("State", 1:3)
+    labels = state_labels
   ) +
   labs(
-    fill = "Fraction Predicted",
-    x = "Actual",
-    y = "Predicted",
-    title = paste("Mean Confusion Matrix Across Bootstrap", conf_unit)
+    fill = "Fraction predicted",
+    x = "Actual state",
+    y = "Predicted state",
+    title = paste("Mean confusion matrix across bootstrap", conf_unit)
   ) +
   theme(
     panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
@@ -1512,7 +1592,7 @@ shap_explain_long <- shap_explain_150 |>
 boot_shap_long <- boot_shap |>
   left_join(shap_explain_long, by = c("row_id", "Predictor")) |>
   left_join(
-    shap_explain_150 |> select(row_id, Site, kg_name, name),
+    shap_explain_150 |> select(row_id, Site, name),
     by = "row_id"
   ) |>
   mutate(
@@ -1542,7 +1622,7 @@ ggplot(shap_importance, aes(x = mean_abs_shap, y = Predictor, fill = State)) +
   labs(
     x = "Mean absolute SHAP value",
     y = NULL,
-    title = "SHAP Importance by State, Pooled Across the Bootstrap"
+    title = "SHAP importance by state, pooled across the bootstrap"
   )
 
 ggsave(
@@ -1589,6 +1669,24 @@ shap_bee <- boot_shap_long |>
     )
   )
 
+theme_set(
+  theme_bw(base_size = 10, base_family = "STIX Two Text") +
+    theme(
+      text = element_text(size = 10),
+      axis.title = element_text(size = 12, face = "bold"),
+      axis.text = element_text(size = 10, colour = "#333333"),
+      legend.title = element_text(size = 10),
+      legend.text = element_text(size = 9.5),
+      plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+      plot.tag = element_text(size = 12, face = "bold"),
+      strip.text = element_text(size = 10, face = "bold"),
+      legend.position = "bottom",
+      panel.grid = element_blank(),
+      strip.background = element_blank()
+    )
+)
+update_geom_defaults("text", list(family = "STIX Two Text"))
+update_theme(geom = element_geom(family = "STIX Two Text"))
 shap_bee_plt <- ggplot(
   shap_bee,
   aes(
@@ -1628,8 +1726,8 @@ shap_bee_plt <- ggplot(
     legend.direction = "horizontal",
     legend.title.position = "top",
     legend.text.position = "bottom",
-    legend.key.height = unit(4, "mm"),
-    legend.key.width = unit(30, "mm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.key.width = unit(1.5, "cm"),
     strip.text = element_text(face = "bold"),
     legend.title = element_text(hjust = 0.5),
     # Add these lines to fix overlap
@@ -1664,7 +1762,7 @@ ggplot(boot_shap_long, aes(x = x, y = shap, color = State)) +
   labs(
     x = "Driver value",
     y = "SHAP value",
-    title = "SHAP Dependence, Pooled Across the Bootstrap"
+    title = "SHAP dependence, pooled across the bootstrap"
   )
 
 ggsave(
@@ -1679,26 +1777,25 @@ ggsave(
 ```
 
 ```{r}
-#| label: SHAP Importance by Region
+#| label: SHAP Importance by Site
 #| eval: true
 
-# kg_name holds one value for each site, so each bar is one site and the
-# label gives the Köppen zone of that site. The colors come from
+# Each bar is one site, labeled by name. The colors come from
 # site_meta, so a site keeps one color across every figure.
 boot_shap_long |>
   summarize(
     mean_abs_shap = mean(abs(shap)),
-    .by = c(Predictor, State, kg_name)
+    .by = c(Predictor, State, name)
   ) |>
-  ggplot(aes(x = mean_abs_shap, y = Predictor, fill = kg_name)) +
+  ggplot(aes(x = mean_abs_shap, y = Predictor, fill = name)) +
   geom_col(position = "dodge") +
   facet_wrap(~State) +
-  scale_fill_manual(values = kg_colors) +
+  scale_fill_manual(values = site_colors) +
   labs(
     x = "Mean absolute SHAP value",
     y = NULL,
     fill = NULL,
-    title = "SHAP Importance by Climate Zone, Pooled Across the Bootstrap"
+    title = "SHAP importance by site, pooled across the bootstrap"
   )
 
 ggsave(
@@ -1792,7 +1889,7 @@ ggplot(importance_ci, aes(x = mean_abs_shap, y = Predictor)) +
   labs(
     x = "Mean absolute SHAP value",
     y = NULL,
-    title = "SHAP Importance with Block Bootstrap Intervals"
+    title = "SHAP importance with block bootstrap intervals"
   )
 
 ggsave(
@@ -1852,7 +1949,7 @@ ggplot(dependence_ci, aes(x = x_mid, color = State, fill = State)) +
   labs(
     x = "Driver value",
     y = "Mean SHAP value",
-    title = "SHAP Dependence with Block Bootstrap Intervals"
+    title = "SHAP dependence with block bootstrap intervals"
   )
 
 ggsave(
@@ -1869,7 +1966,9 @@ ggsave(
 # with these same bin edges, and so does every replicate. So the point
 # curve and the band share one x grid, and the line belongs inside the
 # band.
+# Match Figure 5's block-length-30 ranking across manuscript driver plots.
 shap_order <- boot_shap_long |>
+  filter(block_len == 30) |>
   summarize(
     mean_abs_shap = mean(abs(shap)),
     .by = c(Predictor)
@@ -1889,11 +1988,17 @@ ale_ci <- boot_ale |>
 state_label <- c("1" = "Oxygenated", "2" = "Transitional", "3" = "Hypoxic")
 state_levels <- c("Oxygenated", "Transitional", "Hypoxic")
 
+# state_label_colors <- c(
+#   Oxygenated = "#0072B2",
+#   Transitional = "#009E73",
+#   Hypoxic = "#E69F00"
+# )
 state_label_colors <- c(
-  Oxygenated = "#0072B2",
-  Transitional = "#009E73",
-  Hypoxic = "#E69F00"
+  Oxygenated = "#0077BB",
+  Transitional = "#009988",
+  Hypoxic = "#EE7733"
 )
+
 ale_ci <- boot_ale |>
   filter(block_len == 30) |>
   boot_ci(ale, c("Predictor", "Cluster", "x")) |>
@@ -1913,7 +2018,14 @@ ale_plt <- ggplot(ale_ci, aes(x = x, color = State, fill = State)) +
   geom_hline(yintercept = 0, color = "#85898A") +
   geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.15, color = NA) +
   geom_line(data = ale_point_plt, aes(y = ale), linewidth = 0.5) +
-  facet_wrap(~Predictor, scales = "free_x", nrow = 2) +
+  facet_wrap(
+    ~Predictor,
+    scales = "free_x",
+    nrow = 2,
+    # wrap names of 20+ characters onto two lines (head gradient, water
+    # temperature, precipitation); strips in the same row share a height
+    labeller = label_wrap_gen(width = 20)
+  ) +
   scale_color_manual(values = state_label_colors) +
   scale_fill_manual(values = state_label_colors) +
   scale_x_continuous(
@@ -1932,27 +2044,55 @@ ale_plt <- ggplot(ale_ci, aes(x = x, color = State, fill = State)) +
     )
   ) +
   labs(
-    x = "Feature Value",
-    y = "Accumulated Local Effect",
-    color = "State",
-    fill = "State"
+    x = "Feature value",
+    y = "Accumulated local effect",
+    color = NULL,
+    fill = NULL
   ) +
+  theme_lno(base_size = 8.5, title_size = 9.5) + # L&O: text > 8 pt
   theme(
-    plot.margin = grid::unit(c(0, 0, 0, 0), "lines"),
-    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0, unit = "pt")
+    plot.margin = grid::unit(c(0, 0.1, 0.1, 0.1), "lines"),
+    # pull the legend up toward "Feature value" by removing the space around
+    # it (a negative legend.margin squeezed the legend box and cut off the
+    # bottom of the legend text)
+    legend.margin = ggplot2::margin(0),
+    legend.box.spacing = unit(0, "pt"),
+    # less space between the two rows of panels (default 5.5 pt)
+    panel.spacing.y = unit(1, "pt"),
+    strip.text = element_text(face = "bold") # base size, 8.5 pt
   )
 
-ale_plt
+# ggplot gives every strip the height of the tallest (two-line) label, so the
+# one-line top-row labels sat in two-line strips with a gap above the panels.
+# Swap in the top-row strips (and their row height) from a one-line version
+# of the same facets. Assumes every top-row label fits on one line.
+ale_gt <- ggplotGrob(ale_plt)
+ale_gt_1line <- ggplotGrob(
+  ale_plt + facet_wrap(~Predictor, scales = "free_x", nrow = 2)
+)
+top_strips <- grepl("^strip-t-\\d+-1$", ale_gt$layout$name)
+strip_row <- unique(ale_gt$layout$t[top_strips])
+ale_gt$heights[strip_row] <- ale_gt_1line$heights[strip_row]
+ale_gt$grobs[top_strips] <- ale_gt_1line$grobs[
+  match(ale_gt$layout$name[top_strips], ale_gt_1line$layout$name)
+]
+
+grid::grid.newpage()
+grid::grid.draw(ale_gt)
 ggsave(
-  plot = ale_plt,
+  plot = ale_gt,
   filename = "fig_7.tiff",
   path = here("Figs/Manuscript/"),
   device = ragg::agg_tiff,
-  width = 7.1,
-  height = 3.8,
+  width = 5, # L&O max figure width is 5 in
+  height = 3.35,
   units = "in",
-  dpi = "retina"
+  dpi = 1200, # L&O minimum for line art
+  bg = "white",
+  compression = "lzw"
 )
+
+# to_cmyk(here("Figs/Manuscript", "fig_7.tiff"))
 
 # Block length sensitivity: the interval width for each driver and state,
 # at every pair of block lengths. Each panel plots one pair, the shorter
@@ -1993,7 +2133,7 @@ ggplot(sensitivity_data, aes(x = x, y = y, color = State)) +
   labs(
     x = "Interval width at the shorter block length",
     y = "Interval width at the longer block length",
-    title = "Block Length Sensitivity"
+    title = "Block length sensitivity"
   )
 
 ggsave(
@@ -2033,14 +2173,18 @@ shap_center_importance_overall <- boot_shap_long |>
 overall_importance_ci <- overall_importance_rep |>
   boot_ci(mean_abs_shap, "Predictor") |>
   left_join(shap_center_importance_overall, by = "Predictor") |>
-  mutate(Predictor = fct_reorder(Predictor, mean_abs_shap))
+  mutate(Predictor = factor(Predictor, levels = rev(shap_order)))
 
 shap_plt <- ggplot(
   overall_importance_ci,
   aes(x = mean_abs_shap, y = Predictor)
 ) +
-  geom_col(fill = "#2C3E50") + #2C3E50
-  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  geom_col(fill = "#4F7ABB") + #2C3E50
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) + # bars start on the axis line
+  # wrap long names; "\" + newline is a markdown line break for element_marquee
+  scale_y_discrete(labels = \(x) {
+    gsub("\n", "\\\\\n", scales::label_wrap(15)(x))
+  }) +
   geom_errorbar(
     aes(xmin = lower, xmax = upper),
     width = 0.25,
@@ -2049,37 +2193,61 @@ shap_plt <- ggplot(
   labs(
     x = "Mean |SHAP|",
     y = NULL,
-    title = "SHAP Variable Importance"
+    title = "SHAP variable importance"
+  ) +
+  theme_lno(base_size = 8.5, title_size = 9.5) + # L&O: text > 8 pt
+  theme(
+    # labels right-aligned to the ticks, lines centred within each label.
+    # (ggtext::element_markdown mis-measures text at 1200 dpi: wide word gaps,
+    # labels running into the axis)
+    axis.text.y = marquee::element_marquee(
+      hjust = 1,
+      style = marquee::classic_style(align = "center")
+    )
   )
-
+shap_plt
 blocked_nested_conf_mat_plt <- ggplot(blocked_nested_conf_mat) +
   geom_tile(aes(x = Reference, y = Prediction, fill = freq.Perc)) +
-  scale_fill_viridis_c(
-    option = "viridis",
-    direction = 1,
-    guide = guide_colorbar(
-      title.position = "top",
-      title.hjust = 0.5
-    )
-  ) +
+  # scale_fill_viridis_c(
+  #   option = "viridis",
+  #   direction = 1,
+  #   guide = guide_colorbar(
+  #     title.position = "top",
+  #     title.hjust = 0.5
+  #   )
+  # ) +
   geom_text(
     aes(
       x = Reference,
       y = Prediction,
-      label = n,
-      color = Prediction == Reference
+      label = label,
+      color = freq.Perc > 0.5
     ),
     size = 3
   ) +
+  # scale_color_manual(
+  #   values = c("TRUE" = "black", "FALSE" = "white"),
+  #   guide = "none"
+  # ) +
   scale_color_manual(
-    values = c("TRUE" = "black", "FALSE" = "white"),
+    values = c("TRUE" = "white", "FALSE" = "black"),
     guide = "none"
   ) +
-  geom_text(
-    aes(x = Reference, y = Prediction + 0.2, label = label),
-    color = "black",
-    size = 2.3,
-    na.rm = TRUE
+  scale_fill_scico(
+    palette = "oslo",
+    direction = -1,
+    #breaks = seq(0, 1, 0.25),
+    #limits = c(0, 1),
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      # set the bar size here: a theme-level legend.key.width is multiplied
+      # by 5 for colour bars and overflowed the 2.5 in panel at 5 in wide
+      theme = theme(
+        legend.key.width = unit(4.5, "cm"),
+        legend.key.height = unit(0.3, "cm")
+      )
+    )
   ) +
   scale_y_continuous(
     trans = "reverse",
@@ -2094,21 +2262,30 @@ blocked_nested_conf_mat_plt <- ggplot(blocked_nested_conf_mat) +
     labels = state_labels
   ) +
   labs(
-    fill = "Fraction Predicted",
-    x = "Actual State",
-    y = "Predicted State"
+    fill = "Fraction predicted",
+    x = "Actual state",
+    y = "Predicted state"
   ) +
+  theme_lno(base_size = 8.5, title_size = 9.5) + # L&O: text > 8 pt
   theme(
-    panel.background = element_rect(fill = NA, colour = "black", linewidth = 1),
-    axis.line = element_line(colour = "black"),
+    aspect.ratio = 1, # keep the confusion matrix square
+    # the panel clips its border, so only the inner half of the line shows:
+    # 2 x the axis line width (theme_lno, 0.255) gives a visible line that
+    # matches the axes in the other figures
+    panel.border = element_rect(fill = NA, colour = "black", linewidth = 0.51),
+    axis.line = element_blank(),
     legend.position = "bottom",
-    legend.key.width = unit(1.5, "cm"),
-    legend.key.height = unit(0.3, "cm"),
-    legend.title = element_text(vjust = 1, family = "Helvetica"),
-    axis.text.y = element_text(angle = 90, hjust = 0.5, family = "Helvetica"),
-    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0, unit = "pt")
+    legend.title = element_text(vjust = 1, family = "STIX Two Text"),
+    axis.text.y = element_text(
+      angle = 90,
+      hjust = 0.5,
+      family = "STIX Two Text"
+    ),
+    # room between "Predicted state" and the rotated row labels
+    axis.title.y = element_text(margin = ggplot2::margin(r = 4, unit = "pt")),
+    legend.margin = ggplot2::margin(t = 0, r = 0, b = 0, l = 0, unit = "pt")
   )
-
+blocked_nested_conf_mat_plt
 ggsave(
   filename = "rf_shap_importance_overall_boot_ci.png",
   path = here("Figs/Supplement/"),
@@ -2125,24 +2302,38 @@ shap_conf <- cowplot::plot_grid(
   labels = c("a", "b"),
   label_size = 9,
   label_fontface = "bold",
-  label_fontfamily = "Helvetica",
-  align = "h",
-  axis = "tb"
+  label_fontfamily = "STIX Two Text",
+  #label_fontfamily = "Halyard Text",
+  axis = "tb",
+  rel_widths = c(1, 1)
 ) +
   theme(plot.margin = grid::unit(c(0, 0, 0, 0), "lines"))
 
 shap_conf
-ggsave(
+cowplot::save_plot(
   filename = "fig_5.tiff",
   plot = shap_conf,
   path = here("Figs/Manuscript"),
   device = ragg::agg_tiff,
-  width = 7.1,
-  height = 3.6,
+  base_width = 5, # L&O max figure width is 5 in
+  base_height = 3,
   units = "in",
-  dpi = "retina",
+  dpi = 1200, # L&O minimum for line art
+  bg = "white",
+  compression = "lzw"
+)
+cowplot::save_plot(
+  filename = "fig_5.png",
+  plot = shap_conf,
+  path = here("Figs/Manuscript"),
+  device = ragg::agg_png,
+  base_width = 5, # L&O max figure width is 5 in
+  base_height = 3,
+  units = "in",
+  dpi = 1200, # L&O minimum for line art
   bg = "white"
 )
+# to_cmyk(here("Figs/Manuscript", "fig_5.tiff"))
 
 # The bar above shows magnitude: it cannot say whether a driver pushes a
 # prediction up or down, because abs() erases the sign before the mean.
@@ -2184,7 +2375,7 @@ ggplot(overall_signed_ci, aes(x = mean_shap, y = Predictor, fill = State)) +
   labs(
     x = "Mean SHAP",
     y = NULL,
-    title = "SHAP Variable Importance"
+    title = "SHAP variable importance"
   )
 
 ggsave(
@@ -2227,7 +2418,8 @@ shap_prop_ci <- shap_prop_rep |>
     lower = unname(quantile(shap_prop, 0.025)),
     upper = unname(quantile(shap_prop, 0.975)),
     .by = c(Predictor, State)
-  )
+  ) |>
+  mutate(Predictor = factor(Predictor, levels = rev(shap_order)))
 
 shap_diff_ci <- shap_prop_rep |>
   select(rep, Predictor, State, shap_prop) |>
@@ -2272,6 +2464,10 @@ ggplot(
     ),
     width = 0.25
   ) +
+  # wrap long names; "\" + newline is a markdown line break for element_marquee
+  scale_y_discrete(labels = \(x) {
+    gsub("\n", "\\\\\n", scales::label_wrap(15)(x))
+  }) +
   scale_fill_manual(
     values = state_label_colors,
     guide = guide_legend(
@@ -2285,20 +2481,33 @@ ggplot(
     )
   ) +
   scale_x_continuous(
-    expand = expansion(mult = c(0, 0.05))
+    expand = expansion(mult = c(0, 0.05)) # bars start on the axis line
   ) +
   labs(
-    x = "Proportion of Total Mean |SHAP|",
+    x = "Proportion of total mean |SHAP|",
     y = NULL,
-    fill = "State"
+    fill = NULL
   ) +
+  theme_lno(base_size = 8.5, title_size = 9.5) + # L&O: text > 8 pt
   theme(
-    plot.margin = ggplot2::margin(0.5, 0.5, 0.5, 0.5),
+    #plot.margin = ggplot2::margin(0.5, 0.5, 0.5, 0.5),
     legend.justification = "center",
-    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0, unit = "pt"),
-    legend.title = element_text(hjust = 0.5),
-    axis.title.x = element_text(margin = margin(t = 5)),
-    axis.title.y = element_text(margin = margin(r = 5))
+    # centre the legend on the whole figure, not the panel; the panel sits
+    # right of centre (long y labels) and the legend ran off the right edge
+    # legend.location = "plot",
+    # pull the legend up by removing the space around it; a negative
+    # legend.margin squeezes the legend box and can cut off its text
+    # legend.margin = ggplot2::margin(0),
+    legend.box.spacing = unit(0, "pt"),
+    # legend.title = element_text(hjust = 0.5),
+    # axis.title.x = element_text(margin = margin(t = 5)),
+    # axis.title.y = element_text(margin = margin(r = 5)),
+    # labels right-aligned to the ticks, lines centred within each label
+    axis.text.y = marquee::element_marquee(
+      hjust = 1,
+      style = marquee::classic_style(align = "center")
+    ),
+    plot.margin = grid::unit(c(0.1, 0.1, 0, 0), "lines")
   )
 
 ggsave(
@@ -2308,8 +2517,11 @@ ggsave(
   width = 3.5,
   height = 4,
   units = "in",
-  dpi = "retina"
+  dpi = 1200, # L&O minimum for line art
+  bg = "white",
+  compression = "lzw"
 )
+# to_cmyk(here("Figs/Manuscript", "fig_6.tiff"))
 ```
 ```{r}
 # # Proportion of total |SHAP| within each state and bootstrap replicate
@@ -2533,10 +2745,16 @@ ggsave(
 state_label <- c("1" = "Oxygenated", "2" = "Transitional", "3" = "Hypoxic")
 state_levels <- c("Oxygenated", "Transitional", "Hypoxic")
 
+# state_label_colors <- c(
+#   Oxygenated = "#0072B2",
+#   Transitional = "#009E73",
+#   Hypoxic = "#E69F00"
+# )
+
 state_label_colors <- c(
-  Oxygenated = "#0072B2",
-  Transitional = "#009E73",
-  Hypoxic = "#E69F00"
+  Oxygenated = "#0077BB",
+  Transitional = "#009988",
+  Hypoxic = "#EE7733"
 )
 
 
@@ -2609,12 +2827,12 @@ ggplot(shap_prop_ci, aes(x = shap_norm, y = Predictor, fill = State)) +
   scale_fill_manual(values = state_label_colors) +
   scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
   labs(
-    x = "Proportion of Total |SHAP|",
+    x = "Proportion of total |SHAP|",
     y = NULL,
     fill = "State"
   ) +
   theme(
-    strip.text = element_text(face = "bold", family = "Helvetica"),
+    strip.text = element_text(face = "bold", family = "STIX Two Text"),
     panel.spacing.x = unit(2.0, "lines"),
     axis.title.x = element_text(margin = margin(t = 15)),
     axis.title.y = element_text(margin = margin(r = 10))
@@ -2629,4 +2847,678 @@ ggsave(
   units = "cm",
   dpi = "retina"
 )
+```
+
+
+# Sensitivity to Site Identity
+
+This comparison adds site identity as an unordered categorical predictor to the environmental-only forest. Both models use the same observations, class weights, median imputation, and temporal assessment folds. Each site occurs in both training and assessment data, so this tests predictions for additional days at the eight monitored sites, not transfer to new watersheds. Including Site allows site-specific splits; it is not equivalent to fitting a random intercept.
+
+The comparison holds tuning settings fixed: the site-aware model uses the environmental-only model's selected parameters within each outer fold, and its full-data fit uses `best_params`. This isolates sensitivity to adding Site rather than comparing independently optimized models. ALE is recomputed for both full-data fits on the same baked environmental observations and original bin edges. Site stays at each observation's recorded value during every ALE perturbation. The curves are centered effects on predicted state probability, not absolute probabilities or causal temperature effects. These are point curves without new bootstrap intervals.
+
+```{r}
+#| label: Site Identity Sensitivity Setup
+
+rf_site_data <- rf_data |>
+  mutate(Site = factor(Site, levels = site_meta$Site))
+
+stopifnot(
+  !anyNA(rf_site_data$Site),
+  !"Site" %in% selected_predictors,
+  all(map_lgl(rf_site_data[selected_predictors], is.numeric))
+)
+
+rf_site_recipe <- recipe(
+  reformulate(c(selected_predictors, "Site", "case_wts"), response = "Cluster"),
+  data = rf_site_data
+) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_zv(all_predictors())
+
+# Partition unordered Site levels without imposing the metadata's site order.
+rf_site_spec <- rf_spec |>
+  set_engine(
+    "ranger",
+    seed = 42,
+    num.threads = n_cores,
+    respect.unordered.factors = "partition"
+  )
+
+rf_site_wf <- rf_wf |>
+  update_recipe(rf_site_recipe) |>
+  update_model(rf_site_spec)
+
+rf_site_data |>
+  summarize(
+    n_days = n(),
+    n_hypoxic = sum(Cluster == "3"),
+    n_temp_imputed = sum(is.na(water.temp_14d)),
+    .by = Site
+  )
+```
+
+```{r}
+#| label: Site Identity Sensitivity Performance
+
+# shortcut: tuning stays fixed to isolate Site; retune both models to compare optimized performance.
+site_sensitivity_preds <- map2(folds$splits, folds$id, function(s, fold_id) {
+  train_data <- analysis(s)
+  test_data <- assessment(s)
+  fold_params <- blocked_nested_best_params |>
+    filter(id == fold_id) |>
+    select(mtry, min_n)
+
+  stopifnot(
+    nrow(fold_params) == 1L,
+    all(unique(test_data$Site) %in% unique(train_data$Site))
+  )
+
+  set.seed(42)
+  site_fit <- rf_site_wf |>
+    finalize_workflow(fold_params) |>
+    fit(data = train_data)
+
+  predict(site_fit, test_data) |>
+    bind_cols(predict(site_fit, test_data, type = "prob")) |>
+    bind_cols(test_data |> select(Site, Cluster)) |>
+    mutate(id = fold_id)
+}) |>
+  list_rbind() |>
+  mutate(Model = "with_site") |>
+  bind_rows(blocked_nested_preds |> mutate(Model = "environmental_only"))
+
+stopifnot(
+  all(count(site_sensitivity_preds, Model)$n == nrow(rf_data)),
+  isTRUE(all.equal(
+    site_sensitivity_preds |>
+      filter(Model == "with_site") |>
+      select(id, Site, Cluster),
+    site_sensitivity_preds |>
+      filter(Model == "environmental_only") |>
+      select(id, Site, Cluster)
+  ))
+)
+
+site_sensitivity_prob_cols <- paste0(".pred_", levels(rf_data$Cluster))
+
+site_sensitivity_fold_metrics <- site_sensitivity_preds |>
+  group_by(Model, id) |>
+  rf_metrics(
+    truth = Cluster,
+    estimate = .pred_class,
+    all_of(site_sensitivity_prob_cols)
+  ) |>
+  ungroup()
+
+site_sensitivity_metrics <- site_sensitivity_preds |>
+  group_by(Model) |>
+  rf_metrics(
+    truth = Cluster,
+    estimate = .pred_class,
+    all_of(site_sensitivity_prob_cols)
+  ) |>
+  ungroup() |>
+  pivot_wider(names_from = Model, values_from = .estimate) |>
+  mutate(difference = with_site - environmental_only)
+
+site_sensitivity_metrics
+site_sensitivity_fold_metrics
+```
+
+```{r}
+#| label: Site Identity Sensitivity ALE
+
+set.seed(42)
+rf_site_fit <- rf_site_wf |>
+  finalize_workflow(best_params) |>
+  fit(data = rf_site_data)
+
+site_sensitivity_fits <- list(
+  environmental_only = rf_fit,
+  with_site = rf_site_fit
+)
+
+site_sensitivity_baked <- map(site_sensitivity_fits, extract_mold) |>
+  map("predictors")
+
+stopifnot(
+  setequal(
+    names(site_sensitivity_baked$with_site),
+    c(selected_predictors, "Site")
+  ),
+  is.factor(site_sensitivity_baked$with_site$Site),
+  identical(site_sensitivity_baked$with_site$Site, rf_site_data$Site),
+  isTRUE(all.equal(
+    site_sensitivity_baked$environmental_only[selected_predictors],
+    site_sensitivity_baked$with_site[selected_predictors]
+  ))
+)
+
+# shortcut: these are point curves; use paired temporal block-bootstrap refits for uncertainty.
+site_sensitivity_ale <- imap(
+  site_sensitivity_fits,
+  function(model, model_name) {
+    baked_data <- site_sensitivity_baked[[model_name]]
+    engine <- extract_fit_engine(model)
+
+    map(selected_predictors, function(v) {
+      ale_1d(
+        engine_fit = engine,
+        data = baked_data,
+        feature = v,
+        breaks = ale_breaks[[v]],
+        predictors = names(baked_data),
+        num_threads = n_cores
+      )
+    }) |>
+      list_rbind() |>
+      mutate(Model = model_name)
+  }
+) |>
+  list_rbind()
+
+site_sensitivity_ale_change <- site_sensitivity_ale |>
+  pivot_wider(names_from = Model, values_from = ale) |>
+  mutate(difference = with_site - environmental_only)
+
+site_sensitivity_ale_change |>
+  summarize(
+    max_abs_change = max(abs(difference)),
+    low_to_high_environmental = last(environmental_only) -
+      first(environmental_only),
+    low_to_high_with_site = last(with_site) - first(with_site),
+    .by = c(Predictor, Cluster)
+  )
+```
+
+```{r}
+#| label: Site Identity Sensitivity ALE Figure
+
+site_sensitivity_ale_plot <- site_sensitivity_ale |>
+  mutate(
+    Predictor = factor(pred_label(Predictor), levels = shap_order),
+    State = factor(state_label[Cluster], levels = state_levels)
+  ) |>
+  ggplot(aes(x = x, y = ale, color = State, linetype = Model)) +
+  geom_hline(yintercept = 0, color = "#85898A") +
+  geom_line(linewidth = 0.5) +
+  facet_wrap(~Predictor, scales = "free_x", nrow = 2) +
+  scale_color_manual(values = state_label_colors) +
+  scale_linetype_manual(
+    values = c(environmental_only = "solid", with_site = "dashed"),
+    breaks = c("environmental_only", "with_site"),
+    labels = c("Environmental only", "Environmental + site")
+  ) +
+  scale_x_continuous(
+    breaks = scales::breaks_pretty(n = 5),
+    expand = expansion(mult = 0)
+  ) +
+  labs(
+    x = "Feature value",
+    y = "Accumulated local effect",
+    color = "State",
+    linetype = "Model"
+  )
+
+site_sensitivity_ale_plot
+
+ggsave(
+  filename = "rf_site_identity_ale_comparison.png",
+  plot = site_sensitivity_ale_plot,
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 40,
+  height = 22,
+  units = "cm",
+  dpi = "retina",
+  bg = "white"
+)
+
+saveRDS(
+  list(
+    best_params = best_params,
+    fold_params = blocked_nested_best_params,
+    metrics = site_sensitivity_metrics,
+    fold_metrics = site_sensitivity_fold_metrics,
+    predictions = site_sensitivity_preds,
+    ale = site_sensitivity_ale,
+    ale_change = site_sensitivity_ale_change
+  ),
+  here("Data/rf_site_identity_sensitivity.rds")
+)
+```
+
+
+# LOSO
+
+Leave-one-site-out (LOSO) validation evaluates transfer of the environmental-only classifier to a watershed excluded from fitting. Each outer fold holds out all days from one of the eight sites. Site identity is excluded from the predictors because the held-out watershed has no learned site category. Predictions from all eight outer folds are pooled before calculating the confusion matrix, per-state precision, recall, and F1, and overall performance. Thus, sites without observations of a particular state remain in the evaluation. The pooled metrics give every site-day equal weight; site-level counts and accuracy are also reported.
+
+Tuning is nested inside each outer fold. For each candidate in the same fixed grid used by the temporal validation, each of the seven training sites is held out in turn. The candidate with the highest balanced accuracy across the pooled inner predictions is selected. Median imputation and inverse-frequency class weights are learned from each fit's training rows only. Neither the temporal model's selected parameters nor its fitted forest is used.
+
+This evaluates classifier transfer conditional on the existing pooled DO-state definitions, selected lag windows, and within-site predictor transformations. In particular, the held-out site's covariate record supplies its existing normalization; this is not a test of prediction without that covariate record. It does not repeat upstream clustering or lag selection. With the current 20-candidate grid and 1,000-tree specification, the nested run fits 1,128 forests.
+
+```{r}
+#| label: LOSO Setup
+
+loso_data <- rf_data |>
+  select(-case_wts) |>
+  mutate(.loso_row = row_number())
+
+stopifnot(
+  !anyNA(loso_data$Site),
+  !anyNA(loso_data$Cluster),
+  !any(
+    c("Site", "name", "Date", "Cluster", "case_wts") %in% selected_predictors
+  )
+)
+
+set.seed(42)
+loso_folds <- group_vfold_cv(loso_data, group = Site)
+loso_tune_grid <- blocked_tune_grid |>
+  select(mtry, min_n) |>
+  distinct()
+
+fit_loso_transfer_forest <- function(train_data, params) {
+  stopifnot(all(table(train_data$Cluster) > 0))
+
+  train_data <- train_data |>
+    add_count(Cluster, name = ".n_class") |>
+    mutate(
+      case_wts = importance_weights(n() / (n_distinct(Cluster) * .n_class))
+    ) |>
+    select(-.n_class)
+
+  rec <- recipe(
+    reformulate(c(selected_predictors, "case_wts"), response = "Cluster"),
+    data = train_data
+  ) |>
+    step_impute_median(all_numeric_predictors()) |>
+    step_zv(all_predictors())
+
+  workflow() |>
+    add_recipe(rec) |>
+    add_model(
+      rf_spec |>
+        set_engine("ranger", seed = 42, num.threads = 1) |>
+        finalize_model(params)
+    ) |>
+    add_case_weights(case_wts) |>
+    fit(data = train_data)
+}
+
+loso_folds |>
+  mutate(
+    held_out_site = map_chr(splits, \(s) {
+      unique(as.character(assessment(s)$Site))
+    }),
+    n_train = map_int(splits, \(s) nrow(analysis(s))),
+    n_test = map_int(splits, \(s) nrow(assessment(s)))
+  ) |>
+  select(-splits)
+```
+
+```{r}
+#| label: Run LOSO
+
+loso_results <- (function() {
+  previous_plan <- plan()
+  on.exit(plan(previous_plan))
+  plan(multisession, workers = min(n_cores, nrow(loso_folds)))
+
+  future_map(
+    loso_folds$splits,
+    function(outer_split) {
+      train_data <- analysis(outer_split)
+      test_data <- assessment(outer_split)
+      held_out_site <- unique(as.character(test_data$Site))
+
+      stopifnot(
+        length(held_out_site) == 1L,
+        !any(train_data$Site %in% test_data$Site)
+      )
+
+      inner_folds <- group_vfold_cv(train_data, group = Site)
+      inner_scores <- map(seq_len(nrow(loso_tune_grid)), function(j) {
+        params <- loso_tune_grid[j, ]
+
+        inner_preds <- map(inner_folds$splits, function(inner_split) {
+          inner_train <- analysis(inner_split)
+          inner_test <- assessment(inner_split)
+          stopifnot(!any(inner_train$Site %in% inner_test$Site))
+
+          inner_fit <- fit_loso_transfer_forest(inner_train, params)
+          predict(inner_fit, inner_test) |>
+            bind_cols(inner_test |> select(.loso_row, Cluster))
+        }) |>
+          list_rbind()
+
+        stopifnot(
+          nrow(inner_preds) == nrow(train_data),
+          !anyDuplicated(inner_preds$.loso_row),
+          setequal(inner_preds$.loso_row, train_data$.loso_row)
+        )
+
+        params |>
+          mutate(
+            balanced_accuracy = bal_accuracy_vec(
+              inner_preds$Cluster,
+              inner_preds$.pred_class,
+              estimator = "macro"
+            )
+          )
+      }) |>
+        list_rbind()
+
+      stopifnot(all(is.finite(inner_scores$balanced_accuracy)))
+      best <- inner_scores |>
+        arrange(desc(balanced_accuracy), desc(min_n), mtry) |>
+        slice_head(n = 1)
+
+      outer_fit <- fit_loso_transfer_forest(
+        train_data,
+        best |> select(mtry, min_n)
+      )
+      preds <- predict(outer_fit, test_data) |>
+        bind_cols(predict(outer_fit, test_data, type = "prob")) |>
+        bind_cols(test_data |> select(.loso_row, Site, name, Date, Cluster))
+
+      list(
+        params = best |>
+          mutate(
+            Site = held_out_site,
+            n_train = nrow(train_data),
+            n_test = nrow(test_data)
+          ),
+        inner_scores = inner_scores |> mutate(held_out_site = held_out_site),
+        predictions = preds
+      )
+    },
+    .options = furrr_options(
+      seed = 42,
+      packages = c("tidyverse", "tidymodels", "ranger")
+    ),
+    .progress = TRUE
+  )
+})()
+
+loso_best_params <- map(loso_results, "params") |> list_rbind()
+loso_predictions <- map(loso_results, "predictions") |>
+  list_rbind() |>
+  arrange(.loso_row)
+
+stopifnot(
+  nrow(loso_best_params) == n_distinct(loso_data$Site),
+  n_distinct(loso_best_params$Site) == n_distinct(loso_data$Site),
+  identical(loso_predictions$.loso_row, loso_data$.loso_row),
+  identical(loso_predictions$Site, loso_data$Site),
+  identical(loso_predictions$Cluster, loso_data$Cluster),
+  !anyNA(loso_predictions$.pred_class)
+)
+
+loso_best_params
+```
+
+```{r}
+#| label: Pooled LOSO Metrics
+
+loso_prob_cols <- paste0(".pred_", levels(loso_data$Cluster))
+stopifnot(
+  all(is.finite(as.matrix(loso_predictions[loso_prob_cols]))),
+  all(abs(rowSums(as.matrix(loso_predictions[loso_prob_cols])) - 1) < 1e-8)
+)
+
+loso_metrics <- rf_metrics(
+  loso_predictions,
+  truth = Cluster,
+  estimate = .pred_class,
+  all_of(loso_prob_cols)
+)
+
+loso_confusion <- conf_mat(
+  loso_predictions,
+  truth = Cluster,
+  estimate = .pred_class
+)
+loso_conf_counts <- as_tibble(loso_confusion$table) |>
+  mutate(n_predicted = sum(n), .by = Prediction) |>
+  mutate(n_observed = sum(n), .by = Truth)
+
+loso_per_state <- loso_conf_counts |>
+  filter(Prediction == Truth) |>
+  transmute(
+    Cluster = Truth,
+    State = unname(state_label[as.character(Truth)]),
+    n_observed,
+    n_predicted,
+    true_positive = n,
+    precision = if_else(n_predicted > 0, n / n_predicted, NA_real_),
+    recall = n / n_observed,
+    f1 = 2 * n / (n_predicted + n_observed)
+  )
+
+loso_by_site <- loso_predictions |>
+  summarize(
+    n_days = n(),
+    n_hypoxic = sum(Cluster == "3"),
+    accuracy = mean(Cluster == .pred_class),
+    .by = c(Site, name)
+  )
+
+loso_metrics
+loso_per_state
+loso_by_site
+loso_confusion
+```
+
+```{r}
+# theme_set(
+#   theme_bw(base_size = 10, base_family = "STIX Two Text") +
+#     theme(
+#       text = element_text(size = 10),
+#       axis.title = element_text(size = 12, face = "bold"),
+#       axis.text = element_text(size = 10),
+#       legend.title = element_text(size = 10),
+#       legend.text = element_text(size = 9.5),
+#       plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+#       plot.tag = element_text(size = 12, face = "bold"),
+#       strip.text = element_text(size = 10, face = "bold"),
+#       legend.position = "bottom",
+#       strip.background = element_blank()
+#     )
+# )
+# update_geom_defaults("text", list(family = "STIX Two Text"))
+# update_theme(geom = element_geom(family = "STIX Two Text"))
+```
+```{r}
+#| label: LOSO Confusion Matrix
+
+loso_conf_plot <- loso_conf_counts |>
+  mutate(
+    fraction_predicted = if_else(n_predicted > 0, n / n_predicted, 0),
+    label = if_else(
+      Prediction == Truth,
+      sprintf(
+        "%d\n(%.2f / %.2f)",
+        n,
+        if_else(n_predicted > 0, n / n_predicted, NA_real_),
+        n / n_observed
+      ),
+      as.character(n)
+    )
+  ) |>
+  ggplot(aes(x = Truth, y = Prediction, fill = fraction_predicted)) +
+  geom_tile() +
+  geom_text(aes(label = label, color = fraction_predicted > 0.5), size = 3) +
+  scale_color_manual(
+    values = c("TRUE" = "white", "FALSE" = "black"),
+    guide = "none"
+  ) +
+  scale_fill_scico(
+    palette = "oslo",
+    direction = -1,
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5
+    )
+  ) +
+  # scale_fill_viridis_c(
+  #   option = "viridis",
+  #   direction = 1,
+  #   guide = guide_colorbar(
+  #     title.position = "top",
+  #     title.hjust = 0.5
+  #   )
+  # ) +
+  scale_x_discrete(labels = state_label, position = "top", expand = c(0, 0)) +
+  scale_y_discrete(
+    labels = state_label,
+    limits = rev(levels(loso_data$Cluster)),
+    expand = c(0, 0)
+  ) +
+  labs(
+    x = "Actual state",
+    y = "Predicted state",
+    fill = "Fraction predicted",
+    title = "LOSO predictions",
+    #caption = "Diagonal labels show counts and (precision / recall)."
+  ) +
+  theme(
+    panel.background = element_rect(
+      fill = NA,
+      colour = "black",
+      linewidth = 1
+    ),
+    axis.line = element_line(colour = "black"),
+    axis.text = element_text(colour = "#333333"),
+    legend.position = "bottom",
+    legend.key.width = unit(1.5, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(vjust = 1, family = "STIX Two Text"),
+    axis.text.y = element_text(
+      angle = 90,
+      hjust = 0.5,
+      family = "STIX Two Text"
+    ),
+    legend.margin = ggplot2::margin(t = -5, r = 0, b = 0, l = 0, unit = "pt")
+  )
+
+loso_conf_plot
+ggsave(
+  filename = "rf_loso_confusion_matrix.png",
+  plot = loso_conf_plot,
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 20,
+  height = 20,
+  units = "cm",
+  dpi = 600
+)
+
+# saveRDS(
+#   list(
+#     best_params = loso_best_params,
+#     inner_scores = map(loso_results, "inner_scores") |> list_rbind(),
+#     predictions = loso_predictions,
+#     metrics = loso_metrics,
+#     per_state = loso_per_state,
+#     by_site = loso_by_site,
+#     confusion = loso_confusion,
+#     tuning_grid = loso_tune_grid
+#   ),
+#   here("Data/rf_loso_validation.rds")
+# )
+```
+
+
+```{r}
+conf_fill_scale <- ggplot_build(
+  blocked_nested_conf_mat_plt
+)$plot$scales$get_scales("fill")
+conf_fill_scale$limits <- conf_fill_scale$get_limits()
+conf_fill_scale$breaks <- seq(0.2, 0.8, by = 0.2)
+conf_fill_scale$oob <- scales::squish
+
+blocked_conf_panel <- blocked_nested_conf_mat_plt +
+  conf_fill_scale +
+  labs(title = "Time blocked predictions")
+loso_conf_panel <- loso_conf_plot + conf_fill_scale
+conf_legend <- cowplot::get_legend(blocked_conf_panel)
+
+blocked_loso_conf <- cowplot::plot_grid(
+  cowplot::plot_grid(
+    blocked_conf_panel + theme(legend.position = "none"),
+    loso_conf_panel + theme(legend.position = "none"),
+    labels = c("a", "b"),
+    label_size = 9,
+    label_fontface = "bold",
+    label_fontfamily = "STIX Two Text",
+    align = "h",
+    axis = "tb"
+  ),
+  conf_legend,
+  ncol = 1,
+  rel_heights = c(1, 0.15)
+) +
+  theme(plot.margin = grid::unit(c(0, 0, 0, 0), "lines"))
+
+blocked_loso_conf
+
+ggsave(
+  filename = "blocked_loso_conf.png",
+  plot = blocked_loso_conf,
+  path = here("Figs/Supplement/"),
+  device = ragg::agg_png,
+  width = 7.1,
+  height = 3.6,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+
+```{r}
+# conf_fill_scale <- ggplot_build(
+#   blocked_nested_conf_mat_plt
+# )$plot$scales$get_scales("fill")
+# conf_fill_scale$limits <- c(0, 1)
+# conf_fill_scale$breaks <- seq(0.2, 0.8, by = 0.2)
+# conf_fill_scale$oob <- scales::squish
+
+# blocked_conf_panel <- blocked_nested_conf_mat_plt +
+#   conf_fill_scale +
+#   labs(title = "Time blocked predictions")
+# loso_conf_panel <- loso_conf_plot + conf_fill_scale
+# conf_legend <- cowplot::get_legend(blocked_conf_panel)
+
+# blocked_loso_conf <- cowplot::plot_grid(
+#   cowplot::plot_grid(
+#     blocked_conf_panel + theme(legend.position = "none"),
+#     loso_conf_panel + theme(legend.position = "none"),
+#     labels = c("a", "b"),
+#     label_size = 9,
+#     label_fontface = "bold",
+#     label_fontfamily = "STIX Two Text",
+#     align = "h",
+#     axis = "tb"
+#   ),
+#   conf_legend,
+#   ncol = 1,
+#   rel_heights = c(1, 0.15)
+# ) +
+#   theme(plot.margin = grid::unit(c(0, 0, 0, 0), "lines"))
+
+# blocked_loso_conf
+
+# ggsave(
+#   filename = "blocked_loso_conf.png",
+#   plot = blocked_loso_conf,
+#   path = here("Figs/Supplement/"),
+#   device = ragg::agg_png,
+#   width = 7.1,
+#   height = 3.6,
+#   units = "in",
+#   dpi = 600,
+#   bg = "white"
+# )
 ```

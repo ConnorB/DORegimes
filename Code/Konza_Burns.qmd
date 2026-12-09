@@ -32,6 +32,15 @@ library(sf)
 library(httr2)
 library(flextable)
 library(gt)
+
+# Prefer static STIX faces; the macOS variable font renders bold as regular.
+systemfonts::add_fonts(
+  file.path(
+    path.expand("~/Library/Fonts"),
+    paste0("STIXTwoText-", c("Regular", "Bold", "Italic", "BoldItalic"), ".otf")
+  )
+)
+
 options(HTTPUserAgent = "EDI_CodeGen")
 knitr::opts_chunk$set(results = "hold", fig.show = "hold")
 ```
@@ -136,6 +145,7 @@ knz_sheds_burns |>
   geom_sf(aes(fill = n_burns), color = "white", linewidth = 0.2) +
   geom_sf_label(
     aes(label = paste(NAME, " - ", CODE)),
+    family = "STIX Two Text",
     size = 2.5,
     linewidth = 0,
     label.padding = unit(0.08, "lines"),
@@ -145,10 +155,10 @@ knz_sheds_burns |>
   ) +
   scale_fill_viridis_c(option = "inferno", na.value = "grey90") +
   labs(
-    fill = "Burns Recorded",
-    title = "Konza Burns by Watershed (1972-2026)"
+    fill = "Burns recorded",
+    title = "Konza burns by watershed (1972-2026)"
   ) +
-  theme_bw() +
+  theme_bw(base_family = "STIX Two Text") +
   theme(legend.position = "bottom")
 ```
 
@@ -175,6 +185,19 @@ aims_sheds <- st_read(
   )
 ```
 
+```{r}
+ylorbr <- c(
+  "#FFFFE5",
+  "#FFF7BC",
+  "#FEE391",
+  "#FEC44F",
+  "#FB9A29",
+  "#EC7014",
+  "#CC4C02",
+  "#993404",
+  "#662506"
+)
+```
 
 ```{r}
 #| out-width: 100%
@@ -196,31 +219,44 @@ knz_sheds_burns |>
   ) +
   geom_sf_label(
     aes(label = NAME),
+    family = "STIX Two Text",
     size = 2.5,
     linewidth = 0,
     label.padding = unit(0.08, "lines"),
-    fill = scales::alpha("white", 0.8),
-    color = "grey15",
+    fill = scales::alpha("#DDDDDD", 0.8),
+    color = "#000",
     na.rm = TRUE
   ) +
-  scale_fill_viridis_c(
-    name = "Number of Burns",
-    option = "inferno",
-    na.value = "grey92",
+  # scale_fill_viridis_c(
+  #   name = "Number of burns",
+  #   option = "inferno",
+  #   na.value = "grey92",
+  #   guide = guide_colorbar(
+  #     title.position = "top",
+  #     title.hjust = 0.5,
+  #     barwidth = unit(10, "cm"),
+  #     barheight = unit(0.3, "cm")
+  #   )
+  # ) +
+  scale_fill_gradientn(
+    name = "Number of burns",
+    colors = ylorbr,
+    na.value = "#AAAAAA",
+    oob = scales::squish,
     guide = guide_colorbar(
       title.position = "top",
       title.hjust = 0.5,
-      barwidth = unit(10, "cm"),
+      barwidth = unit(5, "cm"),
       barheight = unit(0.3, "cm")
     )
   ) +
   coord_sf(expand = FALSE) +
   labs(
-    title = "Konza Burns by Watershed (1972-2026)",
+    title = "Konza burns by watershed (1972-2026)",
     x = NULL,
     y = NULL
   ) +
-  ggthemes::theme_few(base_size = 11) +
+  ggthemes::theme_few(base_size = 11, base_family = "STIX Two Text") +
   theme(
     panel.grid.major = element_line(
       color = "grey90",
@@ -234,7 +270,7 @@ knz_sheds_burns |>
   )
 
 ggsave(
-  filename = here("Figs/konza_burns_1972_2026.png"),
+  filename = here("Figs/Supplement/konza_burns_1972_2026.png"),
   device = ragg::agg_png,
   width = 10,
   height = 7,
@@ -246,6 +282,41 @@ ggsave(
 The same map, restricted to burns from 2021 through 2025, the study period.
 `burns_per_watershed_recent` counts only records in that window, so `n_burns` on this map
 means something different from `n_burns` on the full-history map above.
+
+```{r}
+theme_pub <- function(
+  base_size = 12,
+  base_family = "STIX Two Text",
+  map = FALSE
+) {
+  theme_classic(base_size = base_size, base_family = base_family) +
+    theme(
+      text = element_text(colour = "black"),
+      axis.text = element_text(colour = "black"),
+      axis.line = element_line(colour = "black", linewidth = 0.6),
+      axis.ticks = element_line(colour = "black", linewidth = 0.6),
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      plot.background = element_blank(),
+      strip.background = element_blank(),
+      strip.text = element_text(face = "bold"),
+      legend.background = element_blank(),
+      legend.key = element_blank()
+    ) +
+    if (map) {
+      theme(
+        axis.line = element_blank(),
+        panel.border = element_rect(
+          colour = "black",
+          fill = NA,
+          linewidth = 0.4
+        )
+      )
+    } else {
+      theme()
+    }
+}
+```
 
 ```{r}
 #| label: join-spatial-recent
@@ -277,6 +348,7 @@ label_codes <- c(
 )
 library(ggspatial)
 
+
 knz_sheds_burns_recent |>
   mutate(
     NAME = na_if(trimws(CODE), "")
@@ -284,7 +356,7 @@ knz_sheds_burns_recent |>
   ggplot() +
   geom_sf(
     aes(fill = n_burns),
-    color = "white",
+    color = "#7E7E7E",
     linewidth = 0.15
   ) +
   geom_sf(
@@ -296,18 +368,18 @@ knz_sheds_burns_recent |>
   geom_sf_label(
     data = knz_sheds_burns_recent |> filter(CODE %in% label_codes),
     aes(label = CODE),
+    family = "STIX Two Text",
     size = 2.5,
     linewidth = 0,
     label.padding = unit(0.08, "lines"),
-    fill = scales::alpha("white", 0.8),
-    color = "grey15",
+    fill = scales::alpha("#DDDDDD", 0.8),
+    color = "#000",
     na.rm = TRUE
   ) +
-  scale_fill_viridis_c(
-    name = "Number of Burns",
-    option = "plasma",
-    na.value = "grey92",
-    #limits = c(0, 7),
+  scale_fill_gradientn(
+    name = "Number of burns",
+    colors = ylorbr,
+    na.value = "#AAAAAA",
     oob = scales::squish,
     breaks = scales::breaks_width(1),
     guide = guide_colorbar(
@@ -318,6 +390,7 @@ knz_sheds_burns_recent |>
     )
   ) +
   annotation_scale(
+    text_family = "STIX Two Text",
     location = "bl",
     width_hint = 0.25,
     style = "ticks"
@@ -325,12 +398,15 @@ knz_sheds_burns_recent |>
   annotation_north_arrow(
     location = "br",
     which_north = "true",
-    style = north_arrow_orienteering(),
+    style = north_arrow_orienteering(text_family = "STIX Two Text"),
     height = unit(1, "cm"),
     width = unit(1, "cm")
   ) +
+  # scale_color_manual(
+  #   values = c("GP-1" = "#613921", "GP-2" = "#F2C27B")
+  # ) +
   scale_color_manual(
-    values = c("GP-1" = "#613921", "GP-2" = "#F2C27B")
+    values = c("GP-1" = "#004488", "GP-2" = "#66CCEE")
   ) +
   coord_sf(expand = FALSE) +
   labs(
@@ -338,26 +414,22 @@ knz_sheds_burns_recent |>
     x = NULL,
     y = NULL
   ) +
-  ggthemes::theme_few(base_size = 11) +
+  scale_x_continuous(breaks = scales::breaks_width(0.02)) +
+  scale_y_continuous(breaks = scales::breaks_width(0.02)) +
+  theme_pub(map = TRUE) +
   theme(
-    panel.grid.major = element_line(
-      color = "grey90",
-      linewidth = 0.25
-    ),
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid.minor = element_blank(),
     legend.position = "bottom",
     legend.justification = "center",
-    axis.text = element_text(color = "grey40"),
+    axis.text = element_text(color = "#333333"),
     plot.title = element_text(hjust = 0.5)
   )
 
 ggsave(
-  filename = here("Figs/konza_burns_2021_2024.png"),
+  filename = here("Figs/Supplement/konza_burns_2021_2024.png"),
   device = ragg::agg_png,
-  width = 5.5,
-  height = 5.5,
-  dpi = 300,
+  width = 6.5,
+  height = 6.5,
+  dpi = 600,
   units = "in"
 )
 ```
@@ -520,6 +592,7 @@ knz_sheds_burns |>
   ) +
   geom_sf_label(
     aes(label = NAME),
+    family = "STIX Two Text",
     size = 2.5,
     linewidth = 0,
     label.padding = unit(0.08, "lines"),
@@ -528,12 +601,13 @@ knz_sheds_burns |>
     na.rm = TRUE
   ) +
   scale_fill_viridis_c(
+    name = "Number of burns",
     option = "inferno",
     na.value = "grey90",
     guide = guide_colorbar(
       barwidth = unit(12, "cm")
     )
   ) +
-  theme_bw() +
+  theme_bw(base_family = "STIX Two Text") +
   theme(legend.position = "bottom")
 ```

@@ -1,0 +1,628 @@
+---
+title: "Reprex Plots for Ayva"
+author: "CLB"
+date: today
+format:
+  html:
+    embed-resources: true
+  pdf:
+    geometry: margin=1in
+    # Wrap long code lines instead of letting them run off the page
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breaksymbolleft={},commandchars=\\\{\}}
+knitr:
+  opts_chunk:
+    dev: ragg_png
+---
+
+Self-contained reproducible examples of two plots: a PCA biplot of daily dissolved oxygen (DO) metrics colored by k-means DO state (Figure 2), and a confusion matrix for a random forest that predicts those states (Figure 5a).
+
+Both figures run on simulated data. But, it should be easy enough to make similar plots for your data.
+
+# Figure 2: PCA biplot of DO metrics with k-means DO states
+
+```{r}
+#| label: Packages
+#| message: false
+library(dplyr)
+library(tibble)
+library(stringr)
+library(ggplot2)
+library(ggrepel)
+library(ggtext)
+library(ragg)
+
+# Load STIX font, set to whatever you want, missing fonts are skipped
+stix_files <- file.path(
+  path.expand("~/Library/Fonts"),
+  paste0("STIXTwoText-", c("Regular", "Bold", "Italic", "BoldItalic"), ".otf")
+)
+if (all(file.exists(stix_files))) {
+  systemfonts::add_fonts(stix_files)
+}
+
+# Fixes the random numbers
+set.seed(4)
+```
+
+## Colors
+
+Named color palettes. Use a color by name, for example `ku_colors[["Kansas Blue"]]`
+
+```{r}
+#| label: palettes
+# KU Color Palette
+ku_colors <- c(
+  # Primary
+  "Kansas Blue" = "#0051BA",
+  "Crimson" = "#E8000D",
+
+  # Secondary
+  "Night" = "#003459",
+  "Lake" = "#2767FF",
+  "Sky" = "#73CBF2",
+  "Fog" = "#8E9FBC",
+  "Steam" = "#DDE5ED",
+  "Fire" = "#FF3042",
+  "Brick" = "#971B2F",
+  "Wheat" = "#F2A900",
+  "Terra Cotta" = "#C66E4E",
+  "Tallgrass" = "#BE9A79",
+  "Limestone" = "#D7D2CB",
+
+  # Supporting
+  "Jayhawk Yellow" = "#FFC82D",
+  "Signature Gray" = "#85898A",
+
+  # Tints & Shades
+  "Kansas Blue 1" = "#1479FB",
+  "Kansas Blue 2" = "#0170FF",
+  "Kansas Blue 3" = "#004091",
+  "Kansas Blue 4" = "#003171",
+  "Crimson 1" = "#FB5A62",
+  "Crimson 2" = "#FB2F39",
+  "Crimson 3" = "#B90009",
+  "Crimson 4" = "#900007",
+  "Steam 1" = "#E7ECF2",
+  "Steam 2" = "#F2F5F8",
+  "Limestone 1" = "#DFDBD5",
+  "Limestone 2" = "#F5F4F2",
+  "Fog 1" = "#A5B2C9",
+  "Fog 2" = "#E3E7EE",
+  "Sky 1" = "#B6E2F5",
+  "Sky 2" = "#DCF2FC",
+  "Gray 1" = "#F1F1F1",
+  "Gray 2" = "#D9D9D9",
+  "Gray 3" = "#AAAAAA",
+  "Gray 4" = "#7E7E7E",
+  "Text Gray" = "#333333"
+)
+
+# Lawrence, KS Color Palette
+lfk_colors <- c(
+  "Navy" = "#004874",
+  "Light Blue" = "#4197CB",
+  "Gold" = "#F8B23B",
+  "Orange" = "#E55835",
+  "Grey" = "#545859"
+)
+```
+
+## Theme
+
+A clean ggplot2 theme: white background, no grid lines, bold axis titles and the legend below the plot. `base_size` sets every text size in points. `base_family` sets the font. If the font is not installed, ragg uses a default font.
+
+To change the font everywhere, change `base_family` here and the `family = "STIX Two Text"` arguments in the plot code.
+
+```{r}
+#| label: fig2-theme
+theme_lno <- function(base_size = 20, base_family = "STIX Two Text") {
+  # Text layers (geom_text, geom_text_repel) do not follow the theme font, so set their default font as well
+  update_geom_defaults("text", list(family = base_family))
+  update_geom_defaults(ggrepel::GeomTextRepel, list(family = base_family))
+
+  theme_classic(base_size = base_size, base_family = base_family) +
+    theme(
+      geom = element_geom(family = base_family),
+      text = element_text(colour = "black"),
+      axis.title = element_text(size = base_size, face = "bold"),
+      axis.text = element_text(
+        size = base_size,
+        colour = ku_colors[["Text Gray"]]
+      ),
+      axis.line = element_line(colour = "black", linewidth = base_size * 0.03),
+      axis.ticks = element_line(colour = "black", linewidth = base_size * 0.03),
+      panel.grid = element_blank(),
+      panel.background = element_rect(fill = "white", colour = NA),
+      plot.background = element_rect(fill = "white", colour = NA),
+      plot.title = element_text(size = base_size, hjust = 0.5, face = "bold"),
+      plot.tag = element_text(size = base_size, face = "bold"),
+      strip.background = element_blank(),
+      strip.text = element_text(size = base_size, face = "bold"),
+      legend.position = "bottom",
+      legend.text = element_text(size = base_size),
+      legend.title = element_text(size = base_size),
+      legend.background = element_rect(fill = "white", colour = NA),
+      legend.key = element_rect(fill = "white", colour = NA)
+    )
+}
+
+# 7 pt text suits a 3.5 in wide single-column journal figure
+theme_set(theme_lno(base_size = 7))
+```
+
+## Simulated data
+
+The code below needs two tables:
+
+- `site_meta`: one row per site, with `name` (an ordered factor; its level order is the legend order) and `shape` (a ggplot2 point-shape number from 0 to 25, one per site)
+- `daily`: one row per site-day, with `name` (matching `site_meta$name`) and these DO metrics in % saturation:
+  - `avgDO.pctsat`: daily mean DO
+  - `minDO.pctsat`: daily minimum DO
+  - `maxDO.pctsat`: daily maximum DO
+  - `DOpctsat.amp`: daily amplitude (max minus min)
+  - `DOSat.exc`: exceedance probability
+  - `probHypSat`: probability of hypoxia (fraction of the day that is hypoxic)
+
+Remove days with missing values before the PCA. The simulation draws each day from one of three DO states (oxygenated, transitional, or hypoxic) and then derives the metrics from that day's mean and amplitude
+
+```{r}
+#| label: fig2-data
+site_meta <- tibble(
+  name = c("MW-1", "MW-2", "GP-1", "GP-2", "GP-3", "SF-1", "SF-2", "SF-3"),
+  shape = c(11, 6, 1, 12, 0, 8, 2, 3)
+) |>
+  mutate(name = ordered(name, levels = name))
+
+n_days <- 150 # simulated days per site
+
+daily <- tibble(
+  name = rep(site_meta$name, each = n_days),
+  # Pick a DO state for each day: 60% oxygenated, 25% transitional, 15% hypoxic
+  state = sample(
+    c("oxy", "trans", "hyp"),
+    length(name),
+    replace = TRUE,
+    prob = c(0.6, 0.25, 0.15)
+  )
+) |>
+  mutate(
+    # Daily mean DO: high when oxygenated, middling when transitional, low when hypoxic
+    avgDO.pctsat = case_when(
+      state == "oxy" ~ rnorm(n(), 95, 5),
+      state == "trans" ~ rnorm(n(), 65, 15),
+      state == "hyp" ~ rnorm(n(), 20, 8)
+    ),
+    # Daily amplitude: large only on transitional days
+    DOpctsat.amp = abs(case_when(
+      state == "oxy" ~ rnorm(n(), 10, 6),
+      state == "trans" ~ rnorm(n(), 60, 25),
+      state == "hyp" ~ rnorm(n(), 10, 6)
+    )),
+    # Raise the mean where needed so the daily minimum stays above 0
+    avgDO.pctsat = pmax(avgDO.pctsat, DOpctsat.amp / 2 + 1),
+    minDO.pctsat = avgDO.pctsat - DOpctsat.amp / 2,
+    maxDO.pctsat = avgDO.pctsat + DOpctsat.amp / 2,
+    # Fraction of the day below 50% saturation, if DO rises and falls linearly between the daily min and max
+    probHypSat = pmin(pmax((50 - minDO.pctsat) / (DOpctsat.amp + 1), 0), 1),
+    # Rises toward 1 as the daily mean falls below 50% saturation
+    DOSat.exc = plogis((50 - avgDO.pctsat) / 10 + rnorm(n(), 0, 0.3))
+  ) |>
+  select(-state)
+```
+
+## PCA and K-means
+
+This chunk runs a PCA on the five DO metrics, then groups the days into three DO states with k-means on the first two principal components (PCs)
+
+```{r}
+#| label: PCA and K-means
+# Metrics that go into the PCA, with the text for their arrows on the plot, "\n" starts a new line in a label
+var_labels <- c(
+  DOpctsat.amp = "Amplitude",
+  DOSat.exc = "Exceedance\nprobability",
+  probHypSat = "Probability\nof hypoxia",
+  minDO.pctsat = "Min",
+  maxDO.pctsat = "Max"
+)
+
+# PCA on the metrics. scale. = TRUE puts every metric on the same scale (mean 0, sd 1), so metrics with large values do not drive the relationships
+do_pca <- daily |>
+  select(all_of(names(var_labels))) |>
+  prcomp(center = TRUE, scale. = TRUE)
+
+# The sign of each PC is arbitrary: a rerun or new data can mirror the plot
+# Flip PC1 so probability of hypoxia points left (low DO on the left), and flip PC2 so amplitude points up
+# With other metrics, pick a metric for each PC, or delete these lines
+pc_sign <- c(
+  -sign(do_pca$rotation["probHypSat", "PC1"]),
+  sign(do_pca$rotation["DOpctsat.amp", "PC2"])
+)
+do_pca$rotation[, 1:2] <- sweep(do_pca$rotation[, 1:2], 2, pc_sign, `*`)
+do_pca$x[, 1:2] <- sweep(do_pca$x[, 1:2], 2, pc_sign, `*`)
+
+# PC1 and PC2 score for each day (the points on the plot), plus the site and mean DO
+pca_scores <- as_tibble(do_pca$x[, 1:2]) |>
+  mutate(name = daily$name, avgDO.pctsat = daily$avgDO.pctsat)
+
+# Loadings (the arrows) are at most 1 long, which is short next to the scores. Stretch them by about twice the smaller of the largest PC1 and PC2 scores
+# Any number that gives arrows a readable length works
+arrow_scale <- min(
+  (max(pca_scores$PC1) -
+    min(pca_scores$PC1) / (max(pca_scores$PC1) - min(pca_scores$PC1))),
+  (max(pca_scores$PC2) -
+    min(pca_scores$PC2) / (max(pca_scores$PC2) - min(pca_scores$PC2)))
+) *
+  2
+
+# One row per metric: the arrow tip on PC1 and PC2, and its label
+loadings <- as_tibble(do_pca$rotation[, 1:2], rownames = "terms") |>
+  mutate(
+    var_label = var_labels[terms],
+    across(c(PC1, PC2), \(x) x * arrow_scale)
+  )
+
+# Axis titles that show the % of variance each PC explains
+pct_var <- round(100 * do_pca$sdev^2 / sum(do_pca$sdev^2), 1)
+pc1_label <- paste0("PC1 (", pct_var[1], "%)")
+pc2_label <- paste0("PC2 (", pct_var[2], "%)")
+
+# K-means: split the days into 3 clusters using their PC1 and PC2 scores
+km <- kmeans(pca_scores[, c("PC1", "PC2")], centers = 3, nstart = 25)
+
+# K-means numbers its clusters in random order. Renumber them by mean DO (1 = highest) and give each a name
+# For a different number of clusters, change centers above and these names
+pca_scores <- pca_scores |>
+  mutate(Cluster = km$cluster) |>
+  mutate(cluster_mean_DO = mean(avgDO.pctsat), .by = Cluster) |>
+  mutate(
+    Cluster = dense_rank(desc(cluster_mean_DO)),
+    DO_state = factor(
+      c("Oxygenated", "Transitional", "Hypoxic")[Cluster],
+      levels = c("Oxygenated", "Transitional", "Hypoxic")
+    )
+  )
+```
+
+## Plot
+
+Points are days, colored by DO state and shaped by site. Ellipses contain 95% of each state's days. Arrows show how each metric loads on PC1 and PC2. Text boxes describe each state.
+
+```{r}
+#| label: PCA/K-means Plot
+#| fig-width: 3.5
+#| fig-height: 3.5
+# One color per DO state, used for the points, ellipses and legend
+state_colors <- c(
+  Oxygenated = "#0077BB",
+  Transitional = "#009988",
+  Hypoxic = "#EE7733"
+)
+
+# Text-box fills: the same colors with "20" added, which makes them about 13% opaque (8-digit hex is #RRGGBBAA)
+box_fills <- c(
+  Oxygenated = "#0077BB20",
+  Transitional = "#00998820",
+  Hypoxic = "#EE773320"
+)
+
+# Text box for each state
+# PC1 and PC2 are the box centers in plot units: move them to empty space on your plot
+# In the labels, **text** is bold and <br> starts a new line
+state_labels <- tibble(
+  PC1 = c(1.6, -4.0, -1.6),
+  PC2 = c(-1.8, 5.6, -3),
+  DO_state = c("Oxygenated", "Transitional", "Hypoxic"),
+  label = c(
+    "**Oxygenated (state 1)**<br>High DO & low amplitude",
+    "**Transitional (state 2)**<br>High amplitude & wide<br>DO range",
+    "**Hypoxic (state 3)**<br>Low DO & low amplitude"
+  )
+)
+
+kmeans_plt <- ggplot(pca_scores, aes(x = PC1, y = PC2)) +
+  # Days, half transparent so dense areas show through
+  geom_point(
+    aes(fill = DO_state, shape = name, color = DO_state),
+    size = 1,
+    alpha = 0.5,
+    stroke = 0.3
+  ) +
+  # Outline around 95% of each state's days
+  stat_ellipse(
+    aes(color = DO_state),
+    geom = "polygon",
+    level = 0.95,
+    alpha = 0.2,
+    fill = NA
+  ) +
+  # Dashed lines at PC1 = 0 and PC2 = 0
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  # Loading arrows from the origin
+  geom_segment(
+    data = loadings,
+    aes(x = 0, y = 0, xend = PC1, yend = PC2),
+    inherit.aes = FALSE,
+    arrow = arrow(length = unit(0.2, "cm")),
+    color = "black"
+  ) +
+  # Arrow labels, which ggrepel moves so they do not overlap
+  geom_text_repel(
+    data = filter(loadings, !str_detect(var_label, "Exceedance")),
+    aes(x = PC1, y = PC2, label = var_label),
+    inherit.aes = FALSE,
+    size = 2.5,
+    direction = "both",
+    seed = 42,
+    min.segment.length = 1
+  ) +
+  # One label placed by hand: 8% past its arrow tip, right-aligned and just above
+  # Use this for a label that ggrepel puts in a bad spot, or delete this layer and the filter() in the layer above
+  geom_text(
+    data = filter(loadings, str_detect(var_label, "Exceedance")),
+    aes(x = PC1 * 1.08, y = PC2 * 1.08, label = var_label),
+    inherit.aes = FALSE,
+    size = 2.5,
+    lineheight = 0.9,
+    hjust = 1,
+    vjust = -0.25,
+    family = "STIX Two Text"
+  ) +
+  # Widen the x-axis to make room for the text boxes, set to fit your data
+  expand_limits(x = c(-5.5, 3.5)) +
+  scale_color_manual(values = state_colors) +
+  scale_fill_manual(values = state_colors) +
+  # Use the shape from site_meta for each site, in site_meta's order
+  scale_shape_manual(
+    values = setNames(site_meta$shape, site_meta$name),
+    breaks = levels(site_meta$name)
+  ) +
+  labs(x = pc1_label, y = pc2_label, shape = "Watershed") +
+  theme_lno(base_size = 7) +
+  guides(
+    # DO-state legend: one row of solid, full-color circles with no title
+    fill = guide_legend(
+      order = 1,
+      nrow = 1,
+      title = NULL,
+      override.aes = list(
+        shape = 21,
+        colour = unname(state_colors),
+        size = 2.5,
+        alpha = 1
+      )
+    ),
+    # Color has the same values as fill, so hide its duplicate legend
+    color = "none",
+    # Site legend: two rows under a centered "Watershed" title
+    shape = guide_legend(
+      order = 2,
+      nrow = 2,
+      byrow = TRUE,
+      title.position = "top",
+      title.hjust = 0.5,
+      override.aes = list(size = 2.5, alpha = 1)
+    )
+  ) +
+  # Stack the two legends and pack them close together
+  theme(
+    legend.box = "vertical",
+    legend.box.just = "center",
+    legend.spacing.y = unit(0.1, "cm"),
+    legend.key.height = unit(0.4, "cm"),
+    legend.key.width = unit(0.65, "cm"),
+    legend.margin = margin(t = -1.5, r = 0, b = 0, l = 0, unit = "pt")
+  )
+
+# Add one text box per state
+# geom_textbox() takes one box color per layer, so each state needs its own layer
+for (state in names(state_colors)) {
+  kmeans_plt <- kmeans_plt +
+    geom_textbox(
+      data = filter(state_labels, DO_state == state),
+      aes(x = PC1, y = PC2, label = label),
+      inherit.aes = FALSE,
+      size = 2,
+      width = unit(2.3, "cm"), # text wraps at this width
+      lineheight = 0.95,
+      halign = 0.5,
+      box.padding = unit(1, "pt"),
+      box.colour = box_fills[[state]],
+      fill = box_fills[[state]],
+      family = "STIX Two Text"
+    )
+}
+
+kmeans_plt
+```
+
+## Save
+
+Saves a 3.5 × 3.5 in PNG at 320 dpi (`"retina"`). The file goes to a temporary folder; set `filename` to a path of your own to keep it
+
+```{r}
+#| label: Save PCA/K-means Plot
+out_file <- tempfile("fig_2_", fileext = ".png")
+
+ggsave(
+  filename = out_file,
+  plot = kmeans_plt,
+  device = ragg::agg_png,
+  width = 3.5,
+  height = 3.5,
+  units = "in",
+  dpi = "retina",
+  bg = "white"
+)
+
+out_file
+```
+
+# Figure 5a: Confusion Matrix for the Random Forest
+
+## Simulated predictions
+
+The code below needs a table `preds` with one row per day:
+
+- `Cluster`: the actual DO state
+- `.pred_class`: the predicted DO state
+
+Both columns must be factors with levels `1`, `2`, `3`, numbered as in Figure 2 (1 = Oxygenated, 2 = Transitional, 3 = Hypoxic). tidymodels prediction output already has the `.pred_class` column.
+
+```{r}
+#| label: Simulate Figure 5a Data
+#| message: false
+library(scico)
+
+# Number of days in each actual state (1, 2, 3)
+n_actual <- c(2700, 700, 500)
+
+# Chance of each prediction for each actual state
+# Column k gives P(predicted = 1, 2, 3 | actual = k); each column sums to 1
+pred_prob <- cbind(
+  c(0.81, 0.13, 0.06),
+  c(0.40, 0.39, 0.21),
+  c(0.23, 0.20, 0.57)
+)
+
+preds <- tibble(Cluster = rep(1:3, n_actual)) |>
+  mutate(
+    # Draw one prediction per day from its actual state's column
+    .pred_class = vapply(
+      Cluster,
+      \(k) sample(1:3, 1, prob = pred_prob[, k]),
+      integer(1)
+    ),
+    across(c(Cluster, .pred_class), \(x) factor(x, levels = 1:3))
+  )
+```
+
+## Confusion Matrix Table
+
+Counts the days for each combination of predicted and actual state, then calculates:
+
+- **precision**: of the days predicted as a state, the fraction that truly were that state (divides by the row total)
+- **recall**: of the days truly in a state, the fraction predicted correctly (divides by the column total)
+
+Tile color is the precision. The diagonal (correct) tiles show `count (precision / recall)`, and the other tiles show only the count. `yardstick::conf_mat(preds, Cluster, .pred_class)$table` gives the same counts as `table()`.
+
+```{r}
+#| label: Confusion Matrix Table
+conf_mat_tbl <- table(Prediction = preds$.pred_class, Truth = preds$Cluster) |>
+  as_tibble() |>
+  rename(Reference = Truth) |>
+  # Numeric state numbers, so they can be used as tile positions
+  mutate(across(c(Prediction, Reference), \(x) as.integer(as.character(x)))) |>
+  mutate(
+    precision = n / sum(n),
+    freq.Perc = round(n / sum(n), 3), # tile color
+    .by = Prediction
+  ) |>
+  mutate(recall = n / sum(n), .by = Reference) |>
+  mutate(
+    label = if_else(
+      Prediction == Reference,
+      sprintf("%d\n(%.2f / %.2f)", n, precision, recall),
+      as.character(n)
+    )
+  )
+
+conf_mat_tbl
+```
+
+## Plot
+
+Actual states run across the top and predicted states down the side, with state 1 in the top-left corner. Correct predictions are on the diagonal.
+
+```{r}
+#| label: Confusion Matrix
+#| fig-width: 3.55
+#| fig-height: 3.6
+
+# Axis text for states 1, 2, 3
+conf_state_labels <- c("Oxygenated", "Transitional", "Hypoxic")
+
+conf_mat_plt <- ggplot(conf_mat_tbl) +
+  geom_tile(aes(x = Reference, y = Prediction, fill = freq.Perc)) +
+  # White text on dark tiles (above 0.5) and black text on light tiles
+  geom_text(
+    aes(x = Reference, y = Prediction, label = label, color = freq.Perc > 0.5),
+    size = 3
+  ) +
+  scale_color_manual(
+    values = c("TRUE" = "white", "FALSE" = "black"),
+    guide = "none"
+  ) +
+  # "oslo" runs from white to dark blue to black, direction = -1 makes high values dark
+  # Run scico::scico_palette_show() to see others
+  scale_fill_scico(
+    palette = "oslo",
+    direction = -1,
+    guide = guide_colorbar(title.position = "top", title.hjust = 0.5)
+  ) +
+  # Reverse the y-axis so state 1 is at the top, and use state names as axis text
+  # expand = c(0, 0) makes the tiles fill the panel
+  scale_y_continuous(
+    trans = "reverse",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = conf_state_labels
+  ) +
+  # Put the actual-state axis at the top
+  scale_x_continuous(
+    position = "top",
+    expand = c(0, 0),
+    breaks = 1:3,
+    labels = conf_state_labels
+  ) +
+  labs(
+    fill = "Fraction predicted",
+    x = "Actual state",
+    y = "Predicted state"
+  ) +
+  theme_lno(base_size = 7) +
+  theme(
+    # Box around the matrix in place of the two axis lines
+    panel.border = element_rect(fill = NA, colour = "black", linewidth = 0.6),
+    axis.line = element_blank(),
+    # Wide, thin color bar below the plot
+    legend.position = "bottom",
+    legend.key.width = unit(1.5, "cm"),
+    legend.key.height = unit(0.3, "cm"),
+    legend.title = element_text(vjust = 1, family = "STIX Two Text"),
+    # Turn the predicted-state names to run along the y-axis
+    axis.text.y = element_text(
+      angle = 90,
+      hjust = 0.5,
+      family = "STIX Two Text"
+    ),
+    legend.margin = margin(t = -5, r = 0, b = 0, l = 0, unit = "pt")
+  )
+
+conf_mat_plt
+```
+
+## Save
+
+Saves a 3.55 × 3.6 in PNG at 320 dpi (`"retina"`)
+
+```{r}
+#| label: Save Confusion Matrix
+out_file_5a <- tempfile("fig_5a_", fileext = ".png")
+
+ggsave(
+  filename = out_file_5a,
+  plot = conf_mat_plt,
+  device = ragg::agg_png,
+  width = 3.55,
+  height = 3.6,
+  units = "in",
+  dpi = "retina",
+  bg = "white"
+)
+
+out_file_5a
+```
